@@ -166,7 +166,11 @@ a Raspberry Pi Pico, or in kDFU, as for [`run`](run.md#the-32-bit-boards).
   space of at least 8 GiB, or replaces a Linux partition; nothing of iOS is
   resized or touched, so the free space has to be there already.
 - The install adds two entries to the partition header: a boot partition
-  of 512 MiB, which m1n1 starts the system from, and the root. The install
+  of 512 MiB, which m1n1 starts the system from, and the root. The boot
+  partition goes into the smallest other free run that holds it, so that
+  the root keeps the whole chosen free space (on an iPhone 5, the piece of
+  Data's released tail that lies apart from the rest), else into the first
+  chunks of the chosen free space. The install
   system writes the new header only if it adds exactly these over free
   space and changes nothing else.
 - `launch` then starts it through m1n1, as on every other board.

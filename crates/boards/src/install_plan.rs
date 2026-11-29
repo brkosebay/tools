@@ -315,7 +315,21 @@ fn lwvm_plan(
         (Some(part), _) => json!({"create": false, "number": part.number, "start": part.start, "blocks": part.blocks,
                                   "partuuid": part.partuuid, "fs_uuid": part.fs_uuid}),
         (None, Some(wanted)) if layout.disk.header.is_some() && entries + 2 <= 8 => {
+            // Another free run that holds the boot partition, the smallest,
+            // so that the root keeps the whole target: on an iPhone 5 the
+            // released Data tail frees a short run apart from the long one.
+            // Only where the virtual space the header has left holds both
+            // entries, as the target already counts against it.
+            let room = layout.disk.header.as_deref().and_then(|h| lwvm::parse(h, h, None).ok()).map(|s| lwvm::virtual_room(&s).1 / block);
+            let elsewhere = layout
+                .free
+                .iter()
+                .filter(|f| f.start != target.start && f.blocks >= wanted)
+                .min_by_key(|f| f.blocks)
+                .map(|f| f.start)
+                .filter(|_| room.is_some_and(|room| blocks + wanted <= room));
             let place = match &target.kind {
+                Kind::Free if elsewhere.is_some() => elsewhere,
                 Kind::Free if blocks >= wanted + MIN_ROOT_BYTES / block => {
                     let at = start;
                     start += wanted;
@@ -567,6 +581,100 @@ mod tests {
         assert_eq!((after.partitions[2].kind.as_str(), after.partitions[2].name.as_str()), (XBOOTLDR, "Boot"));
         assert_eq!((after.partitions[3].kind.as_str(), after.partitions[3].partuuid.as_str()), (LINUX_DATA, made["root"]["partuuid"].as_str().unwrap()));
         assert_eq!(after.partitions[3].extents.len(), 1);
+    }
+
+    /// An iPhone 5 (N42, 16 GB, 16 MiB chunks) after the iOS resize step has
+    /// cut Data to 4 GiB (256 chunks; made-up identifiers, the phone's
+    /// geometry): Data's released tail frees physical chunks 144..179 apart
+    /// from the long run 436..952 (517 chunks, 8.08 GiB). The long run cannot
+    /// hold a 512 MiB boot partition and an 8 GiB root, so the boot partition
+    /// goes to the short run and the root takes the long one.
+    /// The layout and the plan for an iPhone 5 header (N42, 16 GB, 16 MiB
+    /// chunks; made-up identifiers, the phone's geometry) after the iOS
+    /// resize step released Data's tail: Data's last 36 logical chunks lie
+    /// before the rest of it, so the release frees physical chunks 144..179
+    /// apart from the long run behind Data.
+    fn iphone_5(header: &[u8]) -> (Layout, Target, Result<Value>) {
+        let snapshot = lwvm::parse(header, header, Some(16_000_000_000)).unwrap();
+        let kernel: Vec<Value> = snapshot
+            .partitions
+            .iter()
+            .map(|p| json!({"number": p.number, "start": p.extents[0].physical / 512, "sectors": p.bytes / 512, "fs": null, "fs_uuid": null, "label": null}))
+            .collect();
+        let inspect = json!({
+            "disk": {"path": "/dev/applesftl0", "sector": 4096, "bytes": 16_000_000_000u64, "table": "lwvm", "table_sha256": "t",
+                     "chunk_bytes": snapshot.chunk_bytes, "header": header.iter().map(|b| format!("{b:02x}")).collect::<String>()},
+            "kernel": kernel,
+        });
+        let layout = Layout::from_inspect(&inspect).unwrap();
+        let target = choose(&layout).unwrap();
+        let sizes = Sizes { image_expanded: 3 << 30, layer_expanded: 1 << 20 };
+        let made = plan(&layout, &target, sizes, json!({"bytes": 1}), json!({"path": "/run/orchard/layer"}), entry("Minimal", None, "s5l8950x-n42"), None, None, &mut uuids());
+        (layout, target, made)
+    }
+
+    const N42_CHUNK: u64 = (16 << 20) / 4096;
+
+    /// The new header of `made`: the old entries as they were, then the boot
+    /// partition and the root, each in one piece.
+    fn check_n42_header(made: &Value, before: &[u8]) {
+        let hex = made["disk"]["header"].as_str().unwrap();
+        let after: Vec<u8> = (0..4096).map(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap()).collect();
+        let parts = lwvm::parse(&after, &after, Some(16_000_000_000)).unwrap().partitions;
+        assert_eq!(parts[..2], lwvm::parse(before, before, None).unwrap().partitions[..]);
+        assert_eq!((parts[2].kind.as_str(), parts[2].extents.len(), parts[3].kind.as_str(), parts[3].extents.len()), (XBOOTLDR, 1, LINUX_DATA, 1));
+    }
+
+    fn placed(part: &Value) -> (Option<u64>, Option<u64>, Option<u64>) {
+        (part["number"].as_u64(), part["start"].as_u64(), part["blocks"].as_u64())
+    }
+
+    /// Data cut to 1.5 GiB (96 chunks), the default dual boot: the boot
+    /// partition takes the short run, and the root the whole long run
+    /// 276..952 (677 chunks) rather than what is left of it after the boot
+    /// partition.
+    #[test]
+    fn an_iphone_5_root_keeps_the_whole_long_run() {
+        let header = include_bytes!("testdata-lwvm-n42-mode-a.bin");
+        let (layout, target, made) = iphone_5(header);
+        let c = N42_CHUNK;
+        assert_eq!(layout.free, vec![Free { start: 144 * c, blocks: 36 * c }, Free { start: 276 * c, blocks: 677 * c }]);
+        assert_eq!((target.start, target.blocks), (276 * c, 677 * c));
+        let made = made.unwrap();
+        assert_eq!(placed(&made["boot"]), (Some(3), Some(144 * c), Some(32 * c)));
+        assert_eq!(placed(&made["root"]), (Some(4), Some(276 * c), Some(677 * c)));
+        check_n42_header(&made, header);
+    }
+
+    /// Data cut to 4 GiB (256 chunks): the long run 436..952 (517 chunks,
+    /// 8.08 GiB) holds the root but not the boot partition too, which goes
+    /// to the short run.
+    #[test]
+    fn an_iphone_5_gets_its_boot_partition_in_the_released_data_tail() {
+        let header = include_bytes!("testdata-lwvm-n42-released.bin");
+        let (layout, target, made) = iphone_5(header);
+        let c = N42_CHUNK;
+        assert_eq!(layout.free, vec![Free { start: 144 * c, blocks: 36 * c }, Free { start: 436 * c, blocks: 517 * c }]);
+        assert_eq!((target.kind.clone(), target.start, target.blocks), (Kind::Free, 436 * c, 517 * c));
+        let made = made.unwrap();
+        assert_eq!(placed(&made["boot"]), (Some(3), Some(144 * c), Some(32 * c)));
+        assert_eq!(placed(&made["root"]), (Some(4), Some(436 * c), Some(517 * c)));
+        check_n42_header(&made, header);
+    }
+
+    /// As above, with Data's virtual range 10 chunks further on: the
+    /// virtual space left (545 chunks) holds the root over the long run but
+    /// not the boot partition beside it, so there is no boot partition
+    /// rather than a header that cannot be made.
+    #[test]
+    fn an_iphone_5_boot_partition_is_left_out_where_the_virtual_space_ends() {
+        let (layout, target, made) = iphone_5(include_bytes!("testdata-lwvm-n42-crowded.bin"));
+        let c = N42_CHUNK;
+        assert_eq!(layout.free, vec![Free { start: 144 * c, blocks: 36 * c }, Free { start: 436 * c, blocks: 517 * c }]);
+        assert_eq!(target.blocks, 517 * c);
+        let made = made.unwrap();
+        assert_eq!(made["boot"], Value::Null);
+        assert_eq!(placed(&made["root"]), (Some(3), Some(436 * c), Some(517 * c)));
     }
 
     #[test]
