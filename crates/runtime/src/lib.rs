@@ -193,18 +193,22 @@ pub struct Seen {
 /// numbers name. Modes the flow does not track yet, and devices without an
 /// ECID, are left out.
 pub fn identify(catalog: &Catalog, usb: &orchard_usb::Device) -> Option<Seen> {
-    let mode = match usb.mode {
-        // The boot ROM says when something entered it already.
-        orchard_usb::Mode::Dfu if usb.identity.pwned.is_some() => UsbMode::PwnedDfu,
-        orchard_usb::Mode::Dfu => UsbMode::Dfu,
-        orchard_usb::Mode::Recovery => UsbMode::Recovery,
-        _ => return None,
-    };
     let id = &usb.identity;
     let ecid = &ecid_key(id.ecid.as_deref()?);
     let chip = u32::from_str_radix(id.chip.as_deref()?, 16).ok()?;
     let board = u32::from_str_radix(id.board_id.as_deref()?, 16).ok()?;
-    let device = match catalog.board_for(chip, board) {
+    let found = catalog.board_for(chip, board);
+    // A board entered through kDFU (its own jailbroken iOS runs a patched
+    // iBSS) has no PWND mark, but its loader takes ours: as pwned DFU.
+    let kdfu = matches!(&found, Ok(b) if b.entries.iter().any(|e| e == "kdfu"));
+    let mode = match usb.mode {
+        // The boot ROM says when something entered it already.
+        orchard_usb::Mode::Dfu if usb.identity.pwned.is_some() || kdfu => UsbMode::PwnedDfu,
+        orchard_usb::Mode::Dfu => UsbMode::Dfu,
+        orchard_usb::Mode::Recovery => UsbMode::Recovery,
+        _ => return None,
+    };
+    let device = match found {
         Ok(b) => describe(catalog, &b, ecid),
         Err(_) => Device {
             id: DeviceId(ecid.to_owned()),

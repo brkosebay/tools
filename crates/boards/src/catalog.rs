@@ -30,6 +30,10 @@ pub struct Board {
     /// Feature states (`working`, `untested`, `missing`, `none`), in the
     /// order of the board file.
     pub features: Vec<(String, String)>,
+    /// How the device reaches the boot route (`[boot] entries`): `kdfu`
+    /// where its own jailbroken iOS starts a patched iBSS (kloader), so its
+    /// DFU mode carries no PWND mark yet the loader is already ours.
+    pub entries: Vec<String>,
     dir: PathBuf,
     peripheral_recipe: Option<String>,
 }
@@ -527,6 +531,14 @@ struct DeviceFile {
     support: SupportSection,
     #[serde(default)]
     features: toml::Table,
+    #[serde(default)]
+    boot: BootSection,
+}
+
+#[derive(Deserialize, Default)]
+struct BootSection {
+    #[serde(default)]
+    entries: Vec<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -582,6 +594,7 @@ fn load(name: &str, dir: &Path) -> Result<Board> {
             .into_iter()
             .filter_map(|(k, v)| Some((k, v.as_str()?.to_owned())))
             .collect(),
+        entries: file.boot.entries,
         dir: dir.to_owned(),
         peripheral_recipe: file.firmware.recipe,
     })
