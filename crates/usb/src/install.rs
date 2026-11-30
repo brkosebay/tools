@@ -13,7 +13,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use std::io::Read;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const VENDOR: u16 = 0x05ac;
 pub const PRODUCT: u16 = 0x4146;
@@ -25,9 +25,17 @@ pub const VERSION: u64 = 1;
 /// The largest payload of one message.
 pub const MAX_PAYLOAD: usize = 1 << 20;
 /// How long the device may stay silent before the link counts as lost; it
-/// sends a heartbeat every second.
-pub const SILENCE: Duration = Duration::from_secs(5);
-const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+/// sends a heartbeat every second. Generous, because a slow board (the iPhone
+/// 5, one CPU, a kernel that polls its NAND) may run its heartbeat late.
+pub const SILENCE: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 60 });
+/// The longest one message may wait for a device that still sends heartbeats
+/// to take it. A message is taken only once the device has written what came
+/// before it: on a slow disk, 1 MiB of a well-compressed image is minutes of
+/// writing (81 MiB at 2.5 MiB/s on the iPhone 5 took 32 s), and a fixed 10 s
+/// here cut installs that were going on.
+const STALLED: Duration = Duration::from_secs(600);
+/// How often a waiting write looks at whether the device still shows life.
+const WRITE_SLICE: Duration = Duration::from_secs(1);
 const HEADER: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -182,9 +190,11 @@ impl Event {
     }
 }
 
-/// The OUT direction: whole messages, written in order.
+/// The OUT direction: whole messages, written in order. A write waits for
+/// the device to take the data as long as `alive` says the device shows life;
+/// once it doesn't, the write is given up with [`Kind::Timeout`].
 pub(crate) trait Outbound: Send {
-    fn write(&mut self, data: &[u8], timeout: Duration) -> Result<(), Fault>;
+    fn write(&mut self, data: &[u8], alive: &dyn Fn() -> bool) -> Result<(), Fault>;
 }
 
 /// The IN direction: whatever the next transfer brings. A timeout is not an
@@ -203,15 +213,20 @@ enum Incoming {
 /// Splits the byte stream into messages, forever, until the link fails.
 /// The session's event handler, shared with its reader thread.
 type OnEvent = std::sync::Arc<std::sync::Mutex<Box<dyn FnMut(&Event) + Send>>>;
+/// When the device was last heard (any bytes: answers, events, heartbeats).
+type Heard = std::sync::Arc<std::sync::Mutex<Instant>>;
 
 /// Reads continuously: events go to the handler at once (also when no
 /// request is in flight, e.g. the finishing steps and `done` after the
 /// stream), answers to the session.
-fn reader(mut input: impl Inbound, to_session: mpsc::Sender<Result<Incoming, Fault>>, on_event: OnEvent) {
+fn reader(mut input: impl Inbound, to_session: mpsc::Sender<Result<Incoming, Fault>>, on_event: OnEvent, heard: Heard) {
     let mut buffer: Vec<u8> = Vec::new();
     loop {
         match input.read(Duration::from_millis(500)) {
-            Ok(bytes) => buffer.extend_from_slice(&bytes),
+            Ok(bytes) => {
+                *heard.lock().unwrap() = Instant::now();
+                buffer.extend_from_slice(&bytes)
+            }
             Err(f) if f.kind == Kind::Timeout => continue,
             Err(f) => {
                 let _ = to_session.send(Err(f));
@@ -252,6 +267,7 @@ pub struct Session {
     out: Box<dyn Outbound>,
     incoming: Receiver<Result<Incoming, Fault>>,
     on_event: OnEvent,
+    heard: Heard,
 }
 
 impl Session {
@@ -259,8 +275,10 @@ impl Session {
         let (tx, rx) = mpsc::channel();
         let on_event: OnEvent = std::sync::Arc::new(std::sync::Mutex::new(Box::new(|_: &Event| {})));
         let handler = on_event.clone();
-        std::thread::spawn(move || reader(input, tx, handler));
-        Session { out: Box::new(out), incoming: rx, on_event }
+        let heard: Heard = std::sync::Arc::new(std::sync::Mutex::new(Instant::now()));
+        let reader_heard = heard.clone();
+        std::thread::spawn(move || reader(input, tx, handler, reader_heard));
+        Session { out: Box::new(out), incoming: rx, on_event, heard }
     }
 
     /// Opens the receiver of the install system that `device` is, checking
@@ -278,16 +296,21 @@ impl Session {
 
     fn send(&mut self, action: &'static str, kind: Type, payload: &[u8]) -> Result<(), Failure> {
         let message = frame(kind, payload);
+        // The device takes a message when it has room for it, which on a slow
+        // disk is when it has written what came before. So the wait is judged
+        // by life (heartbeats), not by a clock on the transfer.
+        let (heard, started) = (self.heard.clone(), Instant::now());
+        let alive = move || heard.lock().unwrap().elapsed() < SILENCE && started.elapsed() < STALLED;
         if !compat() {
-            return self.out.write(&message, WRITE_TIMEOUT).map_err(|f| usb(action, f));
+            return self.out.write(&message, &alive).map_err(|f| usb(action, f));
         }
         // Receivers before they read whole transfers: the header and the
         // payload as transfers of their own (functionfs dropped the rest of a
         // transfer longer than one read).
         let (header, body) = message.split_at(HEADER);
-        self.out.write(header, WRITE_TIMEOUT).map_err(|f| usb(action, f))?;
+        self.out.write(header, &alive).map_err(|f| usb(action, f))?;
         if !body.is_empty() {
-            self.out.write(body, WRITE_TIMEOUT).map_err(|f| usb(action, f))?;
+            self.out.write(body, &alive).map_err(|f| usb(action, f))?;
         }
         Ok(())
     }
@@ -403,8 +426,19 @@ mod usb_link {
     pub struct UsbIn(nusb::Endpoint<Bulk, In>);
 
     impl Outbound for UsbOut {
-        fn write(&mut self, data: &[u8], timeout: Duration) -> Result<(), Fault> {
-            let done = self.0.transfer_blocking(data.to_vec().into(), timeout);
+        fn write(&mut self, data: &[u8], alive: &dyn Fn() -> bool) -> Result<(), Fault> {
+            self.0.submit(data.to_vec().into());
+            let done = loop {
+                if let Some(done) = self.0.wait_next_complete(WRITE_SLICE) {
+                    break done;
+                }
+                if !alive() {
+                    // Nothing of a cancelled transfer counts: the session is over.
+                    self.0.cancel_all();
+                    while self.0.wait_next_complete(WRITE_SLICE).is_none() {}
+                    return Err(Fault::new(Kind::Timeout, "the install system stopped taking data and went silent"));
+                }
+            };
             done.status?;
             if done.actual_len != data.len() {
                 return Err(Fault::unexpected("incomplete write to the install system"));
