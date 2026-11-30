@@ -237,6 +237,8 @@ fn reader(mut input: impl Inbound, to_session: mpsc::Sender<Result<Incoming, Fau
             let len = u32::from_le_bytes(buffer[4..8].try_into().unwrap()) as usize;
             let bad = Type::from(buffer[0]).is_none() || buffer[1..4] != [0, 0, 0] || len > MAX_PAYLOAD;
             if bad {
+                let head: String = buffer.iter().take(32).map(|b| format!("{b:02x}")).collect();
+                eprintln!("install: malformed message header, {} bytes buffered, first bytes {head}", buffer.len());
                 let _ = to_session.send(Err(Fault::unexpected("the install system sent a malformed message")));
                 return;
             }
@@ -454,8 +456,14 @@ mod usb_link {
             let packet = self.0.max_packet_size().max(1);
             let len = (MAX_PAYLOAD + HEADER).div_ceil(packet) * packet;
             let done = self.0.transfer_blocking(Buffer::new(len), timeout);
+            // A read cancelled by its timeout may still have taken bytes off
+            // the wire (data that arrived as the cancel went out). Dropping
+            // them loses part of a message and the stream's framing with it.
+            if done.actual_len > 0 {
+                return Ok(done.buffer[..done.actual_len].to_vec());
+            }
             done.status?;
-            Ok(done.buffer[..done.actual_len].to_vec())
+            Ok(Vec::new())
         }
     }
 
