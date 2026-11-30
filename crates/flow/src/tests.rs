@@ -65,7 +65,7 @@ fn ipad8() -> Device {
 }
 
 fn fresh() -> Layout {
-    Layout { total_gb: 128, ipados_gb: 128, ipados_used_gb: 41, outside: vec![], outside_bytes: 0 }
+    Layout { total_gb: 128, ipados_gb: 128, ipados_used_gb: 41, outside: vec![], outside_bytes: 0, ..Default::default() }
 }
 
 fn split_before() -> Layout {
@@ -78,6 +78,7 @@ fn split_before() -> Layout {
             Partition { name: "omarchy-a".into(), filesystem: "ext4".into(), gb: 63 },
         ],
         outside_bytes: 0,
+        ..Default::default()
     }
 }
 
@@ -297,6 +298,37 @@ fn several_devices_ask_to_unplug_until_one_is_left() {
 fn unplugging_the_found_device_goes_back_to_connect() {
     let (s, _) = run(App::Installer, State::start(), vec![dfu(ipad6()), Event::Detached { id: ipad6().id }]);
     assert_eq!(kind(App::Installer, &s), ScreenKind::Connect);
+}
+
+#[test]
+fn below_ios_15_prepare_waits_for_manual_dfu() {
+    let app = App::Installer;
+    let ipad = Device { os: OsVersion::Below15, ..ipad6() };
+    let (s, e) = run(app, State::start(), vec![seen(ipad.clone(), UsbMode::Normal), Event::Continue]);
+    assert!(e.is_empty());
+    assert!(matches!(&s, State::DfuAgain { why: Again::Prepare, seen: None, recovery: None, again: false, .. }));
+    let (reattached, e) = update(app, s.clone(), seen(ipad, UsbMode::Normal));
+    assert!(e.is_empty());
+    assert_eq!(reattached, s);
+}
+
+#[test]
+fn the_helper_answering_during_manual_dfu_opens_the_split_for_the_same_device() {
+    let app = App::Installer;
+    let ipad = Device { os: OsVersion::Below15, ..ipad6() };
+    let (s, _) = run(app, State::start(), vec![seen(ipad.clone(), UsbMode::Normal), Event::Continue]);
+    assert!(matches!(s, State::DfuAgain { why: Again::Prepare, seen: None, .. }));
+    let (s, e) = update(app, s, Event::IpadosReady { layout: fresh() });
+    assert!(matches!(s, State::ChooseSplit { device, layout, .. } if device == ipad && layout == fresh()));
+    assert!(e.is_empty());
+}
+
+#[test]
+fn ios_15_still_enters_recovery_to_prepare() {
+    let ipad = on(ipad6(), "15.0");
+    let (s, e) = run(App::Installer, State::start(), vec![seen(ipad.clone(), UsbMode::Normal), Event::Continue]);
+    assert_eq!(e, vec![Effect::EnterRecovery(ipad.id)]);
+    assert!(matches!(s, State::DfuAgain { why: Again::Prepare, seen: Some(UsbMode::Normal), .. }));
 }
 
 #[test]
@@ -686,7 +718,7 @@ fn create_account() -> State {
 }
 
 fn installed_layout() -> Layout {
-    Layout { total_gb: 128, ipados_gb: 96, ipados_used_gb: 41, outside: vec![], outside_bytes: 0 }
+    Layout { total_gb: 128, ipados_gb: 96, ipados_used_gb: 41, outside: vec![], outside_bytes: 0, ..Default::default() }
 }
 
 #[test]
@@ -1154,6 +1186,100 @@ fn a_refused_split_keeps_its_reason_until_the_split_changes() {
     assert!(flow.split_problem.is_none());
 }
 
+/// The iPhone 7 of 2026-11-30: 43 GB used, but orig-fs holds APFS's minimum
+/// at 103 GB.
+fn held_by_a_snapshot() -> Layout {
+    Layout {
+        ipados_used_gb: 43,
+        ipados_min_gb: 103,
+        snapshot: Some(SystemSnapshot {
+            name: "orig-fs".into(),
+            present: true,
+            removable: true,
+            held_bytes: Some(59_200_000_000),
+            max_omarchy_gb_without: 82,
+        }),
+        ..fresh()
+    }
+}
+
+#[test]
+fn the_minimum_limits_the_split_where_it_is_above_what_is_used() {
+    let l = held_by_a_snapshot();
+    assert_eq!(l.ipados_keeps_gb(), 103);
+    assert_eq!(l.max_omarchy_gb(), 23);
+    assert!(crate::suggested_size(&l) <= 23);
+    assert_eq!(l.removable_snapshot().map(|s| s.name.as_str()), Some("orig-fs"));
+}
+
+#[test]
+fn only_a_removable_snapshot_that_holds_space_is_offered() {
+    let with = |f: &dyn Fn(&mut SystemSnapshot)| {
+        let mut l = held_by_a_snapshot();
+        f(l.snapshot.as_mut().unwrap());
+        l
+    };
+    assert!(with(&|s| s.removable = false).removable_snapshot().is_none(), "iOS boots from it or reverts to it");
+    assert!(with(&|s| s.present = false).removable_snapshot().is_none());
+    assert!(with(&|s| s.held_bytes = None).removable_snapshot().is_none(), "unknown");
+    assert!(with(&|s| s.held_bytes = Some(400_000_000)).removable_snapshot().is_none(), "under 1 GB");
+    assert!(fresh().removable_snapshot().is_none());
+}
+
+#[test]
+fn removing_the_snapshot_returns_to_the_split_with_the_new_minimum() {
+    let (flow, _) = steps(App::Installer, vec![Event::Started, dfu(ipad6()), Event::Continue]);
+    let (flow, _) = step(App::Installer, flow, Event::IpadosReady { layout: held_by_a_snapshot() });
+    assert!(matches!(&flow.state, State::ChooseSplit { layout, .. } if layout.max_omarchy_gb() == 23));
+    let (flow, e) = step(App::Installer, flow, Event::RemoveSnapshot);
+    assert_eq!(e, vec![Effect::RemoveSnapshot { name: "orig-fs".into() }]);
+    assert!(flow.removing_snapshot && matches!(flow.state, State::ChooseSplit { .. }));
+    // Once at a time, and no split meanwhile.
+    let (flow, e) = step(App::Installer, flow, Event::RemoveSnapshot);
+    assert!(e.is_empty());
+    let (flow, _) = step(App::Installer, flow, Event::Approve(true));
+    let (flow, e) = step(App::Installer, flow, Event::Continue);
+    assert!(e.is_empty() && matches!(flow.state, State::ChooseSplit { .. }), "held while removing");
+    // The companion's layout after the removal: the minimum came down.
+    let after = Layout { ipados_min_gb: 44, snapshot: None, ..held_by_a_snapshot() };
+    let (flow, _) = step(App::Installer, flow, Event::IpadosReady { layout: after.clone() });
+    assert!(!flow.removing_snapshot);
+    match &flow.state {
+        State::ChooseSplit { layout, omarchy_gb, approved, .. } => {
+            assert_eq!(layout, &after);
+            assert_eq!(layout.max_omarchy_gb(), 82);
+            assert_eq!(*omarchy_gb, 64, "suggested anew from the new range");
+            assert!(!approved);
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_refused_removal_says_why_and_keeps_the_split_screen() {
+    let (flow, _) = steps(App::Installer, vec![Event::Started, dfu(ipad6()), Event::Continue]);
+    let (flow, _) = step(App::Installer, flow, Event::IpadosReady { layout: held_by_a_snapshot() });
+    let (flow, _) = step(App::Installer, flow, Event::RemoveSnapshot);
+    let (flow, _) = step(App::Installer, flow, Event::SnapshotRefused("no".into()));
+    assert!(!flow.removing_snapshot);
+    assert_eq!(flow.split_problem.as_deref(), Some("no"));
+    let (flow, _) = step(App::Installer, flow, Event::IpadosReady { layout: held_by_a_snapshot() });
+    assert!(matches!(flow.state, State::ChooseSplit { .. }));
+    assert_eq!(flow.split_problem.as_deref(), Some("no"));
+}
+
+#[test]
+fn no_snapshot_is_removed_without_an_offer_or_the_companion() {
+    let (flow, _) = steps(App::Installer, vec![Event::Started, dfu(ipad6()), Event::Continue]);
+    let (flow, _) = step(App::Installer, flow, Event::IpadosReady { layout: fresh() });
+    let (flow, e) = step(App::Installer, flow, Event::RemoveSnapshot);
+    assert!(e.is_empty() && !flow.removing_snapshot, "nothing to offer");
+    let (flow, _) = step(App::Installer, flow, Event::IpadosReady { layout: held_by_a_snapshot() });
+    let (flow, _) = step(App::Installer, flow, Event::CompanionLost);
+    let (flow, e) = step(App::Installer, flow, Event::RemoveSnapshot);
+    assert!(e.is_empty() && !flow.removing_snapshot, "disconnected");
+}
+
 fn with_install_system() -> Flow {
     steps(App::Installer, vec![Event::Started, Event::Attached { device: ipad6(), mode: UsbMode::Install }]).0
 }
@@ -1181,7 +1307,7 @@ fn an_install_system_found_at_start_continues_by_its_phase() {
 
 #[test]
 fn reopening_the_app_on_a_ready_install_system_prepares_into_free_space() {
-    let free = Layout { total_gb: 128, ipados_gb: 64, ipados_used_gb: 20, outside: Vec::new(), outside_bytes: 0 };
+    let free = Layout { total_gb: 128, ipados_gb: 64, ipados_used_gb: 20, outside: Vec::new(), outside_bytes: 0, ..Default::default() };
     let (flow, e) = step(App::Installer, with_install_system(), Event::EnvReady { layout: free });
     assert!(matches!(flow.state, State::CreateAccount { env: Some(_), .. }));
     // Preparing starts once the files it needs are in (they were started
@@ -1191,7 +1317,7 @@ fn reopening_the_app_on_a_ready_install_system_prepares_into_free_space() {
     let (flow, _) = step(App::Installer, flow, Event::Continue);
     assert!(matches!(flow.state, State::Installing { .. }));
     // Too little room: not prepared.
-    let small = Layout { total_gb: 64, ipados_gb: 60, ipados_used_gb: 20, outside: Vec::new(), outside_bytes: 0 };
+    let small = Layout { total_gb: 64, ipados_gb: 60, ipados_used_gb: 20, outside: Vec::new(), outside_bytes: 0, ..Default::default() };
     let (flow, _) = step(App::Installer, with_install_system(), Event::EnvReady { layout: small });
     assert!(matches!(flow.state, State::NotPrepared { .. }));
 }
@@ -1263,7 +1389,7 @@ fn a_split_that_erases_partitions_is_confirmed_in_a_dialog() {
 // ---- Suggested split and resume ----
 
 fn layout_of(total: u32, used: u32) -> Layout {
-    Layout { total_gb: total, ipados_gb: total, ipados_used_gb: used, outside: Vec::new(), outside_bytes: 0 }
+    Layout { total_gb: total, ipados_gb: total, ipados_used_gb: used, outside: Vec::new(), outside_bytes: 0, ..Default::default() }
 }
 
 #[test]
@@ -1476,7 +1602,7 @@ fn a_device_other_work_holds_is_waited_for_not_unplugged() {
 
 #[test]
 fn space_that_is_there_is_measured_in_bytes_against_orchards_least() {
-    let layout = |bytes: u64| Layout { total_gb: 64, ipados_gb: 54, ipados_used_gb: 20, outside: vec![], outside_bytes: bytes };
+    let layout = |bytes: u64| Layout { total_gb: 64, ipados_gb: 54, ipados_used_gb: 20, outside: vec![], outside_bytes: bytes, ..Default::default() };
     // 9.5 GB reads as 10 GB and is less than an 8 GiB root and a 1 GiB boot partition.
     assert_eq!(layout(0).outside_gb(), MIN_OMARCHY_GB);
     assert!(!layout(9_500_000_000).has_room());
@@ -1484,7 +1610,7 @@ fn space_that_is_there_is_measured_in_bytes_against_orchards_least() {
     assert!(!layout(MIN_SYSTEM_BYTES - 1).has_room());
     // Where only whole GB are known, they decide.
     assert!(layout(0).has_room());
-    let small = Layout { total_gb: 64, ipados_gb: 55, ipados_used_gb: 20, outside: vec![], outside_bytes: 0 };
+    let small = Layout { total_gb: 64, ipados_gb: 55, ipados_used_gb: 20, outside: vec![], outside_bytes: 0, ..Default::default() };
     assert!(!small.has_room());
 }
 

@@ -11,6 +11,7 @@ use orchard_boards::catalog::Catalog;
 use orchard_cache::Result;
 use orchard_flow::{step, App, Effect, Event, Flow, UsbMode};
 use std::path::PathBuf;
+use std::sync::atomic::Ordering::SeqCst;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
@@ -173,6 +174,7 @@ pub fn start(options: Options, observer: impl Observer) -> Result<Handle> {
         app_options: orchard_flow::Options::default(),
         login: Default::default(),
         checkra1n: Default::default(),
+        picking_up: Default::default(),
         executor,
         events: tx,
         observer,
@@ -245,6 +247,7 @@ struct Driver<O: Observer> {
     login: std::sync::Arc<std::sync::Mutex<Option<crate::access_dopamine::Login>>>,
     /// The session of checkra1n's helper, until it is taken off again.
     checkra1n: std::sync::Arc<std::sync::Mutex<Option<crate::access_checkra1n::Companion>>>,
+    picking_up: std::sync::Arc<std::sync::atomic::AtomicBool>,
     observer: O,
 }
 
@@ -288,6 +291,7 @@ impl<O: Observer> Driver<O> {
                 Effect::BootInstallEnv(_)
                     | Effect::BootIpadosWithOverlay(_)
                     | Effect::StartSplit { .. }
+                    | Effect::RemoveSnapshot { .. }
                     | Effect::PrepareInstall
                     | Effect::StartInstall(_)
                     | Effect::RestartStream
@@ -333,6 +337,7 @@ impl<O: Observer> Driver<O> {
                 Effect::BootEntry(id) => drop(self.launcher_jobs.send(crate::launcher::Job::Boot(id))),
                 Effect::StartSplit { omarchy_gb } => drop(self.companion_jobs.send(CompanionJob::Split { omarchy_gb })),
                 Effect::RefreshLayout => drop(self.companion_jobs.send(CompanionJob::Refresh)),
+                Effect::RemoveSnapshot { name } => drop(self.companion_jobs.send(CompanionJob::RemoveSnapshot { name })),
                 Effect::PrepareRecovery(id) => crate::recovery_mode::spawn(id, false, self.events.clone()),
                 Effect::RestartFromRecovery(id) => crate::recovery_mode::spawn(id, true, self.events.clone()),
                 Effect::BootInstallEnv(_) | Effect::BootIpadosWithOverlay(_) => {
@@ -344,8 +349,10 @@ impl<O: Observer> Driver<O> {
                         let device = next.state.device().cloned();
                         std::thread::spawn(move || {
                             let token = crate::overlay::Identity::random().token_hex();
-                            let started = crate::overlay::Companion::embedded()
-                                .and_then(|companion| crate::access_checkra1n::companion(&executor, &companion.helper, &token, orchard_flow::system_name()));
+                            let ecid = device.as_ref().map(|d| d.id.0.clone());
+                            let started = crate::overlay::Companion::embedded().and_then(|companion| {
+                                crate::access_checkra1n::companion(&executor, ecid.as_deref(), &companion.helper, &token, orchard_flow::system_name())
+                            });
                             match (started, device) {
                                 (Ok(session), Some(device)) => {
                                     let _ = jobs.send(CompanionJob::Attach { udid: session.udid.clone(), device, token });
@@ -577,7 +584,19 @@ impl<O: Observer> Driver<O> {
                                 && self.only.as_ref().is_some_and(|only| only.ecid.is_some())
                                 && watcher.ecid(d).is_none()
                         };
-                        let mut unnamed: Vec<_> = unnamed.into_iter().filter(|d| orchard_usb::apple_device(d) && !asked(d)).collect();
+                        // Another device that runs iOS is only in danger from palera1n,
+                        // which takes such a device into recovery mode. With the helper
+                        // and the start both chosen and neither of them palera1n
+                        // (checkra1n takes devices in DFU mode, and its start waits for
+                        // those by itself; the ibss route goes by ECID and port), it is
+                        // left alone and doesn't hold the run up.
+                        let ios_safe = self.only.is_some()
+                            && flow.options.helper.is_some_and(|h| h != orchard_flow::Helper::Palera1n)
+                            && flow.options.start.is_some_and(|s| s != orchard_flow::Start::Palera1n);
+                        let mut unnamed: Vec<_> = unnamed
+                            .into_iter()
+                            .filter(|d| orchard_usb::apple_device(d) && !asked(d) && !(ios_safe && d.mode == orchard_usb::Mode::Normal))
+                            .collect();
                         // One piece of work on a device at a time: a device in
                         // DFU mode is taken before the flow hears of it, and one
                         // that other work holds is left to it.
@@ -618,6 +637,40 @@ impl<O: Observer> Driver<O> {
                                 if let Some(udid) = watcher.udid(&device.id) {
                                     self.udids.insert(device.id.clone(), udid);
                                 }
+                                // iOS as checkra1n started it, from a session before this
+                                // one (the installer was started again): the helper is put
+                                // there now, and the flow picks up at the split when it
+                                // answers, without another round through DFU mode, which
+                                // would restart the device under a split that may be running.
+                                let ours = self.only.as_ref().is_some_and(|only| only.ecid.is_some());
+                                if ours && flow.options.helper == Some(orchard_flow::Helper::Checkra1n) && {
+                                    let slot = self.checkra1n.lock().expect("checkra1n");
+                                    slot.is_none() && self.picking_up.compare_exchange(false, true, SeqCst, SeqCst).is_ok()
+                                } {
+                                    let (events, jobs, slot, device) = (self.events.clone(), self.companion_jobs.clone(), self.checkra1n.clone(), device.clone());
+                                    let picking_up = self.picking_up.clone();
+                                    std::thread::spawn(move || {
+                                        let Some(udid) = crate::access_checkra1n::running(&device.id.0) else {
+                                            picking_up.store(false, SeqCst);
+                                            return;
+                                        };
+                                        let token = crate::overlay::Identity::random().token_hex();
+                                        let started = crate::overlay::Companion::embedded()
+                                            .and_then(|companion| crate::access_checkra1n::companion_on(udid, &companion.helper, &token, orchard_flow::system_name()));
+                                        match started {
+                                            Ok(session) => {
+                                                let mut slot = slot.lock().expect("checkra1n");
+                                                if slot.is_none() {
+                                                    let udid = session.udid.clone();
+                                                    *slot = Some(session);
+                                                    let _ = jobs.send(CompanionJob::Attach { udid, device, token });
+                                                }
+                                            }
+                                            Err(e) => drop(events.send(Event::ChainFailed(e.to_string()))),
+                                        }
+                                        picking_up.store(false, SeqCst);
+                                    });
+                                }
                             }
                         }
                         // Other Apple devices besides the one being worked on:
@@ -627,10 +680,15 @@ impl<O: Observer> Driver<O> {
                             let mut others = if target.is_none() && !unnamed.is_empty() {
                                 // Only devices that were not named are there.
                                 listed_devices(&catalog, &watcher, &unnamed, None)
-                            } else if watcher.others(&devices, target.as_ref()).is_empty() {
-                                Vec::new()
                             } else {
-                                listed_devices(&catalog, &watcher, &devices, flow.state.device())
+                                // The ones in the way, and the target with them:
+                                // not the devices the rule leaves alone.
+                                let mut shown = watcher.others(&devices, target.as_ref());
+                                shown.retain(|d| !(ios_safe && d.mode == orchard_usb::Mode::Normal));
+                                if !shown.is_empty() {
+                                    shown.extend(devices.iter().filter(|d| target.as_ref().is_some_and(|t| watcher.is_target(d, t))).cloned());
+                                }
+                                listed_devices(&catalog, &watcher, &shown, flow.state.device())
                             };
                             // A device other work holds says so in place of its mode.
                             for (device, holder) in &in_use {
@@ -677,9 +735,19 @@ impl<O: Observer> Driver<O> {
                                 // The token of the helper that runs there: the
                                 // helper app's on the route without DFU, else
                                 // the overlay's.
+                                // A helper this run put there through checkra1n's SSH has its
+                                // own token, whatever the flow makes of the helper just now
+                                // (before the device's version is known it names none, and
+                                // the overlay's token then took the place of the right one:
+                                // the helper refused every connection). With checkra1n chosen
+                                // there is no overlay, so no token until that helper runs.
+                                let ours = self.checkra1n.lock().expect("checkra1n").as_ref().map(|s| s.token.clone());
+                                let chosen = flow.options.helper == Some(orchard_flow::Helper::Checkra1n);
                                 let token = |udid: &str| match flow.helper() {
+                                    _ if ours.is_some() => ours.clone(),
                                     Some(orchard_flow::Helper::Dopamine) => crate::helper_app::token(&self.executor, udid),
-                                    Some(orchard_flow::Helper::Checkra1n) => self.checkra1n.lock().expect("checkra1n").as_ref().map(|s| s.token.clone()),
+                                    Some(orchard_flow::Helper::Checkra1n) => None,
+                                    _ if chosen => None,
                                     _ => self.executor.companion_token(),
                                 };
                                 if let Some((udid, token)) = udid.and_then(|udid| token(&udid).map(|token| (udid, token))) {
@@ -720,7 +788,7 @@ fn listed_devices(
     target: Option<&orchard_flow::Device>,
 ) -> Vec<orchard_flow::Other> {
     // Whether a listed device is the one being installed on (orchard_usb::others).
-    let is_target = |d: &orchard_usb::Device| target.is_some_and(|t| watcher.others(std::slice::from_ref(d), Some(&t.id)).is_empty());
+    let is_target = |d: &orchard_usb::Device| target.is_some_and(|t| watcher.is_target(d, &t.id));
     devices
         .iter()
         .filter(|d| orchard_usb::apple_device(d))

@@ -54,10 +54,28 @@ fn earlier_system(gb: u32) -> Vec<Partition> {
 /// split asks before it erases it.
 fn ipados_layout() -> Layout {
     if std::env::var_os("ORCHARD_DEMO_EXISTING").is_some() && !SPLIT.load(std::sync::atomic::Ordering::Relaxed) {
-        return Layout { total_gb: 128, ipados_gb: 96, ipados_used_gb: 41, outside: earlier_system(32), outside_bytes: 0 };
+        return Layout { total_gb: 128, ipados_gb: 96, ipados_used_gb: 41, outside: earlier_system(32), outside_bytes: 0, ..Default::default() };
     }
-    Layout { total_gb: 128, ipados_gb: 128, ipados_used_gb: 41, outside: Vec::new(), outside_bytes: 0 }
+    // ORCHARD_DEMO_SNAPSHOT=1: iOS's orig-fs holds APFS's minimum at 103 GB
+    // (an iPhone 7 with iOS 14.1), until it is removed.
+    if std::env::var_os("ORCHARD_DEMO_SNAPSHOT").is_some() && !SNAPSHOT_REMOVED.load(std::sync::atomic::Ordering::Relaxed) {
+        let snapshot = orchard_flow::SystemSnapshot {
+            name: "orig-fs".into(),
+            present: true,
+            removable: true,
+            held_bytes: Some(59_200_000_000),
+            max_omarchy_gb_without: 82,
+        };
+        return Layout { total_gb: 128, ipados_gb: 128, ipados_used_gb: 43, ipados_min_gb: 103, snapshot: Some(snapshot), ..Default::default() };
+    }
+    if std::env::var_os("ORCHARD_DEMO_SNAPSHOT").is_some() {
+        return Layout { total_gb: 128, ipados_gb: 128, ipados_used_gb: 43, ipados_min_gb: 44, ..Default::default() };
+    }
+    Layout { total_gb: 128, ipados_gb: 128, ipados_used_gb: 41, outside: Vec::new(), outside_bytes: 0, ..Default::default() }
 }
+
+/// The demo's snapshot was removed.
+static SNAPSHOT_REMOVED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// What the install system reports: empty space after a split, which asked
 /// about erasing by itself; the earlier system where the split was skipped,
@@ -69,6 +87,7 @@ fn env_layout(omarchy_gb: u32) -> Layout {
         ipados_used_gb: 41,
         outside: if SPLIT.load(std::sync::atomic::Ordering::Relaxed) { Vec::new() } else { earlier_system(omarchy_gb) },
         outside_bytes: 0,
+        ..Default::default()
     }
 }
 
@@ -149,6 +168,10 @@ pub fn run(app: App, mut observer: impl Observer, input: Receiver<Event>, _event
                     due.push((at(5.), Event::IpadosReady { layout: ipados_layout() }));
                 }
                 Effect::RefreshLayout => due.push((at(1.), Event::IpadosReady { layout: ipados_layout() })),
+                Effect::RemoveSnapshot { .. } => {
+                    SNAPSHOT_REMOVED.store(true, std::sync::atomic::Ordering::Relaxed);
+                    due.push((at(2.), Event::IpadosReady { layout: ipados_layout() }));
+                }
                 Effect::StartSplit { omarchy_gb: gb } => {
                     *omarchy_gb = gb;
                     // ORCHARD_DEMO_REFUSE=1: the first split is refused, to see that screen.

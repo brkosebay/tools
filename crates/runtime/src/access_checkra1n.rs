@@ -46,25 +46,60 @@ fn fail(message: impl Into<String>) -> Error {
     Error::new(Code::Refused, message.into())
 }
 
-/// The one device running iOS on USB, by its UDID.
-fn udid() -> Result<Option<String>> {
-    let mut usb: Vec<_> = usbmux::devices(Path::new(usbmux::SOCKET))?.into_iter().filter(|d| d.usb).collect();
-    match usb.len() {
-        0 => Ok(None),
-        1 => Ok(Some(usb.remove(0).udid)),
-        _ => Err(fail("more than one device running iOS is connected; connect only the one to resize")),
-    }
+/// The devices running iOS on USB, by their UDIDs.
+fn udids() -> Result<Vec<String>> {
+    Ok(usbmux::devices(Path::new(usbmux::SOCKET))?.into_iter().filter(|d| d.usb).map(|d| d.udid).collect())
+}
+
+/// Whether checkra1n's SSH server greets on this device.
+fn greets(udid: &str) -> bool {
+    let Ok(mut stream) = usbmux::connect(Path::new(usbmux::SOCKET), udid, SSH_PORT) else { return false };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let mut greeting = [0u8; 4];
+    stream.read_exact(&mut greeting).is_ok() && &greeting == b"SSH-"
 }
 
 /// The device whose SSH server sends its greeting over the cable: that, not
 /// checkra1n's exit, is the start having worked (its command line goes on
 /// waiting for the next DFU device).
-fn ssh_answers() -> Result<Option<String>> {
-    let Some(udid) = udid()? else { return Ok(None) };
-    let Ok(mut stream) = usbmux::connect(Path::new(usbmux::SOCKET), &udid, SSH_PORT) else { return Ok(None) };
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-    let mut greeting = [0u8; 4];
-    Ok((stream.read_exact(&mut greeting).is_ok() && &greeting == b"SSH-").then_some(udid))
+///
+/// With the target's ECID (`ecid`), other devices running iOS may stay
+/// connected: only the device that tells this ECID over lockdown is asked
+/// for the greeting, and nothing is sent to port 44 of any other. Without
+/// an ECID there must be one device running iOS, as before.
+fn ssh_answers(ecid: Option<&str>) -> Result<Option<String>> {
+    let mut usb = udids()?;
+    let udid = match ecid {
+        Some(wanted) => {
+            let is = |udid: &String| {
+                crate::lockdown::ask(Path::new(usbmux::SOCKET), udid).ok().and_then(|a| a.ecid).is_some_and(|e| crate::ecid_key(&e) == crate::ecid_key(wanted))
+            };
+            usb.into_iter().find(is)
+        }
+        None => match usb.len() {
+            0 => None,
+            1 => Some(usb.remove(0)),
+            _ => return Err(fail("more than one device running iOS is connected; connect only the one to resize, or name it with --ecid")),
+        },
+    };
+    Ok(udid.filter(|u| greets(u)))
+}
+
+/// Other devices checkra1n would take or disturb: it has no way to be told
+/// which device it is for, and goes for any in DFU mode. Recovery mode and
+/// Pongo count too (it starts devices from there). `ecid` and `at` (the
+/// target's port) say which one is ours.
+fn in_checkra1ns_way(ecid: Option<&str>, at: Option<&str>) -> Vec<String> {
+    let ours = |d: &orchard_usb::Device| match (d.identity.ecid.as_deref(), ecid) {
+        (Some(a), Some(b)) => crate::ecid_key(a) == crate::ecid_key(b),
+        _ => at.is_some_and(|at| d.location == at),
+    };
+    orchard_usb::list()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|d| matches!(d.mode, orchard_usb::Mode::Dfu | orchard_usb::Mode::Recovery | orchard_usb::Mode::Pongo) && !ours(d))
+        .map(|d| format!("{} in {} mode at {}", d.product.clone().unwrap_or_else(|| "a device".into()), d.mode.as_str(), d.location))
+        .collect()
 }
 
 /// usbmuxd is not running: on Linux it may start only once iOS is on USB.
@@ -74,11 +109,44 @@ fn not_running(error: &Error) -> bool {
 
 /// Runs checkra1n until the device's SSH server answers, and returns the
 /// device's UDID.
-fn start_ios(executor: &Executor) -> Result<String> {
+fn start_ios(executor: &Executor, ecid: Option<&str>) -> Result<String> {
+    // The target's port, while it is in DFU mode: what it is known by in
+    // the modes that don't tell an ECID.
+    let at: Option<String> = orchard_usb::list().unwrap_or_default().into_iter().find_map(|d| {
+        let named = ecid.is_some_and(|e| d.identity.ecid.as_deref().is_some_and(|k| crate::ecid_key(k) == crate::ecid_key(e)));
+        (d.mode == orchard_usb::Mode::Dfu && named).then(|| d.location.clone())
+    });
+    // checkra1n takes any device in DFU mode: it only starts once ours is
+    // the only one it could take. Others are waited for, a minute at most.
+    let clear = Instant::now() + Duration::from_secs(60);
+    loop {
+        let others = in_checkra1ns_way(ecid, at.as_deref());
+        if others.is_empty() {
+            break;
+        }
+        if Instant::now() > clear {
+            return Err(fail(format!("checkra1n would also take another device ({}); it can't be told which one to start. Start again once that device has left DFU and recovery mode", others.join(", "))));
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
     let (pin, release) = crate::flags::checkra1n_pin().ok_or_else(|| Error::new(Code::NotFound, "checkra1n publishes no build for this computer"))?;
     let checkra1n = executor.palera1n(pin, release)?;
+    // ORCHARD_CHECKRA1N_ACCESS: another checkra1n for this route. The pinned
+    // 0.1337.3 started iOS 14.1 on an iPhone 7 with its kernel patches but
+    // without its SSH server (2026-11-30); resize-apfs's own route pins
+    // 0.12.4, the last release for iOS 12 to 14.
+    let checkra1n = std::env::var_os("ORCHARD_CHECKRA1N_ACCESS").map(PathBuf::from).unwrap_or(checkra1n);
     let (log, log_path) = executor.log_file("checkra1n")?;
-    let mut command = Command::new(&checkra1n);
+    // On an Apple Silicon Mac the x86_64 slice runs, under Rosetta: the arm64
+    // slice of checkra1n 0.1337.3 resets an iPhone 7 at the checkm8 trigger
+    // (see chain.rs, run_tool).
+    let mut command = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        let mut c = Command::new("/usr/bin/arch");
+        c.arg("-x86_64").arg(&checkra1n);
+        c
+    } else {
+        Command::new(&checkra1n)
+    };
     // -v: it says when the device drops off after the exploit, which the
     // USB port reset goes by.
     command.args(["--cli", "-v"]).stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log);
@@ -97,16 +165,38 @@ fn start_ios(executor: &Executor) -> Result<String> {
     });
     let mut child = command.spawn()?;
     let until = Instant::now() + BOOT;
+    // Once checkra1n says it is done with our device it is stopped: left
+    // running, it waits for the next device in DFU mode and takes it.
+    let mut done = false;
+    let mut ticks = 0u32;
     let outcome = loop {
-        std::thread::sleep(Duration::from_secs(3));
-        let usbmuxd_down = match ssh_answers() {
+        std::thread::sleep(Duration::from_secs(1));
+        ticks += 1;
+        if !done {
+            // Another device came into its reach while it runs: stop it at once.
+            let others = in_checkra1ns_way(ecid, at.as_deref());
+            if !others.is_empty() {
+                break Err(fail(format!("another device came into DFU or recovery mode while checkra1n ran ({}); checkra1n was stopped so that it does not start that one", others.join(", "))));
+            }
+            if std::fs::read_to_string(&log_path).is_ok_and(|l| l.contains("All Done")) {
+                done = true;
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+        if ticks % 3 != 0 {
+            continue;
+        }
+        let usbmuxd_down = match ssh_answers(ecid) {
             Ok(Some(udid)) => break Ok(udid),
             Err(e) if !not_running(&e) => break Err(e),
             waiting => waiting.err(),
         };
-        if let Ok(Some(status)) = child.try_wait() {
-            if !status.success() {
-                break Err(fail(format!("checkra1n failed ({status}); its log: {}", log_path.display())));
+        if !done {
+            if let Ok(Some(status)) = child.try_wait() {
+                if !status.success() {
+                    break Err(fail(format!("checkra1n failed ({status}); its log: {}", log_path.display())));
+                }
             }
         }
         if Instant::now() > until {
@@ -326,8 +416,22 @@ const COMPANION: &str = "/private/var/OrchardCompanion";
 
 /// Starts iOS on the device in DFU mode with checkra1n and the companion's
 /// `helper` there, taking `token` and saying `system` for what is installed.
-pub fn companion(executor: &Executor, helper: &[u8], token: &str, system: &str) -> Result<Companion> {
-    let udid = start_ios(executor)?;
+pub fn companion(executor: &Executor, ecid: Option<&str>, helper: &[u8], token: &str, system: &str) -> Result<Companion> {
+    let udid = start_ios(executor, ecid)?;
+    companion_on(udid, helper, token, system)
+}
+
+/// The UDID of the device with this ECID when iOS on it already runs as
+/// checkra1n started it (its SSH server answers): an installer started again
+/// goes on from there, without another round through DFU mode.
+pub fn running(ecid: &str) -> Option<String> {
+    ssh_answers(Some(ecid)).ok().flatten()
+}
+
+/// Puts the companion's helper on a device checkra1n has started and starts
+/// it. A helper an earlier session left is stopped first; a split it was
+/// doing is in the engine's journal, and the new helper goes on with it.
+pub fn companion_on(udid: String, helper: &[u8], token: &str, system: &str) -> Result<Companion> {
     let ssh = Ssh::open(&udid)?;
     let (program, pidfile) = (format!("{COMPANION}/orchard-companion"), format!("{COMPANION}/helper.pid"));
     ssh.must(
@@ -407,7 +511,7 @@ pub fn run(executor: &Executor, app: &Older, say: &dyn Fn(&str), done: &mut dyn 
 /// One checkra1n start and one session.
 fn round(executor: &Executor, app: &Older, say: &dyn Fn(&str), done: &mut dyn FnMut(&dyn Fn() -> bool) -> Result<Asked>) -> Result<Asked> {
     say("Starting iOS with checkra1n");
-    let udid = start_ios(executor)?;
+    let udid = start_ios(executor, None)?;
     say("iOS is up; copying Resize APFS");
     let ssh = Ssh::open(&udid)?;
     ssh.must(&format!("{}; {}", leftover(OLD_SESSION, OLD_APP), leftover(SESSION, APP)), "Removing an earlier session", None)?;

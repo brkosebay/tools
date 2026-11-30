@@ -169,22 +169,59 @@ pub struct Partition {
 }
 
 /// The storage as iPadOS (split) or the install environment (install) reads it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Layout {
     pub total_gb: u32,
     pub ipados_gb: u32,
+    /// What iPadOS's files take (APFS's allocated blocks), rounded up.
     pub ipados_used_gb: u32,
+    /// The smallest size APFS reports it can shrink to, rounded up; 0 where
+    /// it isn't known. A snapshot can hold it far above what is used.
+    pub ipados_min_gb: u32,
     /// Everything after iPadOS; overwritten by the install.
     pub outside: Vec<Partition>,
     /// The bytes after iPadOS, where they were read off the disk; 0 where
     /// only whole GB are known.
     pub outside_bytes: u64,
+    /// iOS's system snapshot (iOS 12 to 14), where the companion reports one.
+    pub snapshot: Option<SystemSnapshot>,
 }
 
+/// A snapshot of iOS's system volume (checkra1n's "orig-fs", iOS 12 to 14),
+/// as resize-apfs's engine reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SystemSnapshot {
+    pub name: String,
+    pub present: bool,
+    /// iOS neither boots from it nor would revert to it, and the companion
+    /// can remove it.
+    pub removable: bool,
+    /// How much it raises APFS's minimum size; None where unknown.
+    pub held_bytes: Option<u64>,
+    /// The most Omarchy A could have without it, estimated from
+    /// `held_bytes` (iOS's own minimum is read again after the removal).
+    pub max_omarchy_gb_without: u32,
+}
+
+/// A snapshot holding less than this isn't offered for removal.
+pub const SNAPSHOT_OFFER_BYTES: u64 = 1_000_000_000;
+
 impl Layout {
+    /// What iPadOS keeps at least: what it uses, or APFS's minimum where
+    /// that is higher.
+    pub fn ipados_keeps_gb(&self) -> u32 {
+        self.ipados_used_gb.max(self.ipados_min_gb)
+    }
     /// The most iPadOS can give up while keeping its used space.
     pub fn max_omarchy_gb(&self) -> u32 {
-        self.total_gb.saturating_sub(self.ipados_used_gb + HEADROOM_GB)
+        self.total_gb.saturating_sub(self.ipados_keeps_gb() + HEADROOM_GB)
+    }
+    /// The snapshot worth offering to remove: there, removable, and holding
+    /// at least [`SNAPSHOT_OFFER_BYTES`] that the split could otherwise use.
+    pub fn removable_snapshot(&self) -> Option<&SystemSnapshot> {
+        self.snapshot.as_ref().filter(|s| {
+            s.present && s.removable && s.held_bytes.is_some_and(|b| b >= SNAPSHOT_OFFER_BYTES) && s.max_omarchy_gb_without > self.max_omarchy_gb()
+        })
     }
     pub fn outside_gb(&self) -> u32 {
         self.total_gb - self.ipados_gb
@@ -372,6 +409,9 @@ pub enum Event {
     EditSignIn { apple_id: String, password: String },
     EditCode(String),
     SetOmarchySize(u32),
+    /// On the split screen: remove iOS's system snapshot that holds space
+    /// (`Layout::removable_snapshot`). The new layout follows (IpadosReady).
+    RemoveSnapshot,
     Approve(bool),
     EditAccount(Account),
     SelectEntry(usize),
@@ -422,6 +462,9 @@ pub enum Event {
     /// The companion refused the split or it stopped, with the reason: as
     /// a failed split, and the reason shows on the split screen.
     SplitRefused(String),
+    /// The companion didn't remove the snapshot, with the reason; the split
+    /// screen shows it and the layout as it is follows.
+    SnapshotRefused(String),
     EnvReady { layout: Layout },
     /// Stream progress, from the receiver's `stream` events.
     InstallProgress(u8),
@@ -479,6 +522,9 @@ pub enum Effect {
     StartSplit { omarchy_gb: u32 },
     /// Read iPadOS's storage again ("Check again" after freeing space).
     RefreshLayout,
+    /// Remove the system snapshot of this name through the companion, then
+    /// read the storage again (IpadosReady, or SnapshotRefused first).
+    RemoveSnapshot { name: String },
     BootInstallEnv(DeviceId),
     /// Start transferring the system while the user fills in the account.
     /// Inspect, Plan and stage the layer and firmware: everything but the
@@ -550,6 +596,8 @@ pub struct Flow {
     pub system_ready: bool,
     /// The split erases partitions: its confirmation dialog is open.
     pub confirming_split: bool,
+    /// The companion is removing the system snapshot; no split meanwhile.
+    pub removing_snapshot: bool,
     /// The launcher's chosen entry was handed to m1n1 and is starting.
     pub entry_started: bool,
     /// The launcher asks which entry to start even when there is one: a
@@ -688,7 +736,7 @@ impl Flow {
     }
 
     pub fn new() -> Flow {
-        Flow { ask_entry: false, state: State::start(), assets: Assets::default(), write_waiting: false, start_waiting: None, boot_waiting: None, companion: false, split_problem: None, install_problem: None, resuming: false, boot_stalled: false, booting: false, unresponsive: false, disk_exists: None, disk_file: None, system_ready: false, confirming_split: false, entry_started: false, start_attempt: 0, start_problem: None, start_log: Vec::new(), others: Vec::new(), held: Vec::new(), options: Options::default(), at: None, welcome: false, enter_problem: None }
+        Flow { ask_entry: false, state: State::start(), assets: Assets::default(), write_waiting: false, start_waiting: None, boot_waiting: None, companion: false, split_problem: None, install_problem: None, resuming: false, boot_stalled: false, booting: false, unresponsive: false, disk_exists: None, disk_file: None, system_ready: false, confirming_split: false, removing_snapshot: false, entry_started: false, start_attempt: 0, start_problem: None, start_log: Vec::new(), others: Vec::new(), held: Vec::new(), options: Options::default(), at: None, welcome: false, enter_problem: None }
     }
 
     /// The asset the current step waits for, for "Getting your iPad ready…".
@@ -1027,8 +1075,29 @@ fn step_inner(app: App, mut flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
             flow.companion = true;
             return (flow, out);
         }
-        // A split starts only while the companion can take it.
-        Event::Continue if matches!(flow.state, State::ChooseSplit { .. }) && !flow.companion => return (flow, out),
+        // A split starts only while the companion can take it, and not while
+        // it removes the snapshot.
+        Event::Continue if matches!(flow.state, State::ChooseSplit { .. }) && (!flow.companion || flow.removing_snapshot) => return (flow, out),
+        // The snapshot the split screen offers, once at a time, while the
+        // companion is there; the screen stays (the new layout follows).
+        Event::RemoveSnapshot => {
+            let name = match &flow.state {
+                State::ChooseSplit { layout, .. } if flow.companion && !flow.removing_snapshot => layout.removable_snapshot().map(|s| s.name.clone()),
+                _ => None,
+            };
+            if let Some(name) = name {
+                flow.removing_snapshot = true;
+                flow.split_problem = None;
+                out.push(Effect::RemoveSnapshot { name });
+            }
+            return (flow, out);
+        }
+        Event::SnapshotRefused(reason) => {
+            if std::mem::take(&mut flow.removing_snapshot) && matches!(flow.state, State::ChooseSplit { .. }) {
+                flow.split_problem = Some(reason);
+            }
+            return (flow, out);
+        }
         // A split that erases partitions is confirmed in a dialog first.
         Event::Continue
             if !flow.confirming_split && matches!(&flow.state, State::ChooseSplit { layout, .. } if !layout.outside.is_empty()) =>
@@ -1060,6 +1129,8 @@ fn step_inner(app: App, mut flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
     }
     if matches!(event, Event::IpadosReady { .. }) {
         flow.companion = true;
+        // The layout after the snapshot's removal (or as it is, after a refusal).
+        flow.removing_snapshot = false;
     }
     // A changed split is a new attempt: the old reason no longer applies.
     if matches!(event, Event::SetOmarchySize(_) | Event::Approve(_)) && matches!(flow.state, State::ChooseSplit { .. }) {
@@ -1109,6 +1180,7 @@ fn step_inner(app: App, mut flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
     }
     if !matches!(flow.state, State::ChooseSplit { .. }) {
         flow.confirming_split = false;
+        flow.removing_snapshot = false;
     }
     // A held boot only counts while the flow still waits for it.
     if !matches!(flow.state, State::WaitingForIpados { .. }) {
@@ -1135,9 +1207,22 @@ fn step_inner(app: App, mut flow: Flow, event: Event) -> (Flow, Vec<Effect>) {
 /// start of the device while other Apple devices are on USB.
 fn route(flow: &mut Flow, effects: Vec<Effect>, out: &mut Vec<Effect>) {
     let fetch = |assets: Vec<Asset>| assets.into_iter().map(Effect::Fetch);
+    // Starts that are addressed to the device itself don't wait for other
+    // devices to go: the ibss route (gaster's worker matches the ECID, chip
+    // and board, and everything after it goes to the device's port), and
+    // checkra1n's start of iOS, which waits by itself for the devices
+    // checkra1n could take (access_checkra1n::start_ios). palera1n and
+    // checkra1n as boot routes take the first device they find, and wait.
+    let own_start = flow.state.device().is_some_and(|d| rules::start(&flow.options, d, false) == Some(Start::Ibss));
+    let own_helper = flow.helper() == Some(Helper::Checkra1n);
     for effect in effects {
+        let addressed = match effect {
+            Effect::BootIpadosWithOverlay(_) => own_helper,
+            Effect::BootInstallEnv(_) | Effect::ListEntries(_) => own_start,
+            _ => false,
+        };
         match effect {
-            Effect::BootIpadosWithOverlay(_) | Effect::BootInstallEnv(_) | Effect::ListEntries(_) if !flow.others.is_empty() => {
+            Effect::BootIpadosWithOverlay(_) | Effect::BootInstallEnv(_) | Effect::ListEntries(_) if !flow.others.is_empty() && !addressed => {
                 if matches!(effect, Effect::BootIpadosWithOverlay(_)) {
                     out.extend(fetch(flow.assets.start(&[Asset::Overlay])));
                 }
@@ -1371,6 +1456,13 @@ fn update_plain(app: App, ctx: &Ctx, state: State, event: Event) -> (State, Vec<
             let omarchy_gb = suggested_size(&layout);
             (S::ChooseSplit { device, layout, omarchy_gb, approved: false }, none())
         }
+        // The same once the round into DFU mode for the split has begun: the
+        // helper answers (iOS as checkra1n started it earlier still runs), so
+        // there is nothing to start and the device stays as it is.
+        (S::DfuAgain { device, why, .. }, E::IpadosReady { layout }) if !why.installs() => {
+            let omarchy_gb = suggested_size(&layout);
+            (S::ChooseSplit { device, layout, omarchy_gb, approved: false }, none())
+        }
         // An install system already running when the installer started (or
         // came back): continue by its phase (the install worker reads it).
         // Nothing planned yet: the account form, as after a boot.
@@ -1392,7 +1484,7 @@ fn update_plain(app: App, ctx: &Ctx, state: State, event: Event) -> (State, Vec<
                 S::CreateAccount {
                     device,
                     account: Account::default(),
-                    env: Some(Layout { total_gb: 0, ipados_gb: 0, ipados_used_gb: 0, outside: Vec::new(), outside_bytes: 0 }),
+                    env: Some(Layout::default()),
                     erase_approved: true,
                     slow: false,
                 },
@@ -1530,6 +1622,9 @@ fn update_plain(app: App, ctx: &Ctx, state: State, event: Event) -> (State, Vec<
         // into recovery mode again.
         (S::DfuAgain { device: d, why, seen, again, .. }, E::Attached { device, mode: UsbMode::Normal }) if d.id == device.id => {
             let device = carried(&d, device);
+            if !via_recovery(&device, why) {
+                return (S::DfuAgain { device, why, seen, recovery: None, again }, none());
+            }
             let effects = vec![Effect::EnterRecovery(device.id.clone())];
             (S::DfuAgain { device, why, seen: Some(UsbMode::Normal), recovery: None, again: again || seen == Some(UsbMode::Recovery) }, effects)
         }
@@ -1765,6 +1860,22 @@ fn dfu_round(device: Device, why: Again, at: Option<UsbMode>) -> State {
 /// the user's to restart first; the round's screen says so. A device the
 /// installer can't take from DFU mode into a loader is the user's to bring
 /// into pwned DFU mode.
+/// Whether a device running iOS is restarted into recovery mode before the
+/// person brings it into DFU mode. Not for the rounds checkra1n starts (iOS
+/// 12 to 14, into iOS for the split): on an iPhone 7 with iOS 14.1, DFU mode
+/// entered from recovery mode made checkra1n's exploit reset the device
+/// every time (0.1337.3, arm64 and x86_64 slices, 7 of 7), and DFU mode
+/// entered straight from iOS worked (3 of 3, 0.1337.3 and 0.12.4;
+/// 2026-11-30). Only that one device was tried.
+fn via_recovery(device: &Device, why: Again) -> bool {
+    let below_15 = match device.os {
+        OsVersion::Below15 => true,
+        OsVersion::Exact(v) => v < Version(15, 0, 0),
+        OsVersion::AtLeast15 | OsVersion::Unknown => false,
+    };
+    why.installs() || !below_15
+}
+
 fn to_dfu(device: Device, why: Again, at: Option<UsbMode>) -> (State, Vec<Effect>) {
     if why.installs() && device.routes.needs_pwned() {
         // The user's board takes the device as it is, running iOS: nothing
@@ -1773,12 +1884,14 @@ fn to_dfu(device: Device, why: Again, at: Option<UsbMode>) -> (State, Vec<Effect
         let failed = u32::from(matches!(why, Again::Retry | Again::RetryPrepare) && at == Some(UsbMode::Normal));
         return (State::WaitPwned { device, why, failed, left: at != Some(UsbMode::Normal), restarting: false }, Vec::new());
     }
-    let id = device.id.clone();
-    let effects = match at {
-        Some(UsbMode::Normal) => vec![Effect::EnterRecovery(id)],
-        _ => Vec::new(),
-    };
-    (dfu_round(device, why, at), effects)
+    if at == Some(UsbMode::Normal) {
+        if !via_recovery(&device, why) {
+            return (dfu_round(device, why, None), Vec::new());
+        }
+        let effects = vec![Effect::EnterRecovery(device.id.clone())];
+        return (dfu_round(device, why, at), effects);
+    }
+    (dfu_round(device, why, at), Vec::new())
 }
 
 /// DFU mode is reached: what the round was for.
@@ -1826,7 +1939,7 @@ fn suggested_size(layout: &Layout) -> u32 {
         return layout.outside_gb().min(max);
     }
     let half = layout.total_gb / 2;
-    let leaving = layout.total_gb.saturating_sub(layout.ipados_used_gb + SUGGESTED_BUFFER_GB);
+    let leaving = layout.total_gb.saturating_sub(layout.ipados_keeps_gb() + SUGGESTED_BUFFER_GB);
     half.min(leaving).max(MIN_OMARCHY_GB).min(max)
 }
 

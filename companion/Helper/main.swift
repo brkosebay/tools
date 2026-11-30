@@ -228,17 +228,23 @@ final class Server: @unchecked Sendable {
     private let latestLock = NSLock()
     private var latest: Data?
 
-    private func publish(_ snapshot: ServiceSnapshot?) {
-        guard let snapshot, let data = try? JSONEncoder().encode(snapshot) else { return }
+    // Keep an in-flight inspection from restoring pre-removal fields in the engine
+    // or publishing an older answer after the removal. Cached reads stay independent.
+    private let inspectionLock = NSLock()
+
+    @discardableResult
+    private func publish(_ read: () throws -> ServiceSnapshot) throws -> (snapshot: ServiceSnapshot, data: Data) {
+        inspectionLock.lock(); defer { inspectionLock.unlock() }
+        let snapshot = try read()
+        let data = try JSONEncoder().encode(snapshot)
         latestLock.lock(); latest = data; latestLock.unlock()
+        return (snapshot, data)
     }
 
     private func latestSnapshot() throws -> Data {
         latestLock.lock(); let data = latest; latestLock.unlock()
         if let data { return data }
-        let fresh = try JSONEncoder().encode(engine.snapshot())
-        latestLock.lock(); latest = fresh; latestLock.unlock()
-        return fresh
+        return try publish { try engine.snapshot() }.data
     }
 
     /// Held locked for as long as the helper runs: one helper owns the journal.
@@ -272,10 +278,11 @@ final class Server: @unchecked Sendable {
         // engine is synchronous and lock-guarded, iOS 12 has no async).
         Thread.detachNewThread { [self] in
             while true {
-                engine.refresh()
-                let snapshot = try? engine.snapshot()
-                publish(snapshot)
-                status.update(snapshot)
+                let latest = try? publish {
+                    engine.refresh()
+                    return try engine.snapshot()
+                }
+                status.update(latest?.snapshot)
                 Thread.sleep(forTimeInterval: 1)
             }
         }
@@ -392,7 +399,21 @@ final class Server: @unchecked Sendable {
                     let data = try JSONEncoder().encode(engine.start(StartRequest(planID: plan.id, requestID: UUID())))
                     try reply(fd, okJSON: data)
                     // The copy shows the running split from now on.
-                    publish(try? engine.snapshot())
+                    _ = try? publish { try engine.snapshot() }
+                case "remove_snapshot":
+                    // iOS's system snapshot (orig-fs, iOS 12-14), as the Resize APFS app
+                    // removes it: the engine checks the name and the revision again, makes
+                    // a read-only live system volume writable (checkra1n 0.12.4) and reads
+                    // the storage anew, with APFS's new minimum. Nothing restarts.
+                    guard let name = args["name"] as? String, !name.isEmpty,
+                          let revisionText = args["revision"] as? String, let revision = UUID(uuidString: revisionText)
+                    else { throw ResizeError("Removing a snapshot needs its name and the layout's revision.") }
+                    log("removing the snapshot \(name)")
+                    let after = try publish {
+                        try engine.removeSnapshot(SnapshotRequest(revision: revision, name: name))
+                    }
+                    log("removed the snapshot \(name)")
+                    try reply(fd, okJSON: after.data)
                 default: throw ResizeError("Unknown request.")
                 }
             } catch {

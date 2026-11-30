@@ -300,7 +300,16 @@ fn run_tool(executor: &Executor, session: &mut Session<Host>, from: Mode, name: 
     // and its progress can be followed while it runs.
     let mut command = if cfg!(target_os = "macos") {
         let mut c = Command::new("/usr/bin/script");
-        c.arg("-q").arg("/dev/null").arg(&palera1n).args(args);
+        c.arg("-q").arg("/dev/null");
+        // checkra1n 0.1337.3 is a universal binary, and its arm64 slice
+        // resets an iPhone 7 (D101, iOS 14.1) at the checkm8 trigger: the
+        // device leaves DFU mode and restarts instead of coming back in
+        // download mode (five runs of five, 2026-11-30). The x86_64 slice
+        // under Rosetta took the same device to PongoOS, so that slice runs.
+        if name == "checkra1n" && cfg!(target_arch = "aarch64") {
+            c.arg("/usr/bin/arch").arg("-x86_64");
+        }
+        c.arg(&palera1n).args(args);
         c
     } else {
         let line = std::iter::once(palera1n.as_os_str().to_owned())

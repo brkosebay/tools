@@ -34,6 +34,12 @@ the release. Each file is checked before it is used.
    the existing split. With a terminal and neither, the run offers both to
    choose from. Resizing runs a helper in
    iPadOS ([The helper that resizes](#the-helper-that-resizes)).
+   On iOS 12 to 14, a system snapshot a jailbreak left (`orig-fs`) can hold
+   iPadOS's smallest size far above what it uses. Where it holds 1 GB or
+   more, the split screen says how much and how large the system could be
+   without it, and asks whether to remove it (No by default);
+   `--remove-snapshot` removes it without asking. A jailbreak's "restore
+   root filesystem" no longer works afterwards; iPadOS keeps running.
 3. **DFU mode.** To start the install system, orchard restarts the device
    into recovery mode and guides it from there into DFU mode
    ([DFU mode](#dfu-mode)).

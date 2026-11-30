@@ -62,7 +62,13 @@ pub fn start(executor: &Executor, session: &mut Session<Host>, board: &str, keys
 
     say("Preparing the patched iBoot");
     let plan = boot_firmware::Plan::new(&catalog, &board, Some("iboot"))?;
-    let mut firmware = plan.prepare(&board, &store, &Boot { chain: Some("iboot"), keys, im4m: None })?;
+    // ORCHARD_IM4M=FILE: wrap the boot chain with this manifest (the device's own ticket) instead of
+    // the pinned one. The SEP boot ROM only takes a sepOS signed by the manifest the AP booted with.
+    let own_manifest = std::env::var_os("ORCHARD_IM4M").map(std::path::PathBuf::from);
+    if let Some(path) = &own_manifest {
+        say(&format!("Using the manifest {}", path.display()));
+    }
+    let mut firmware = plan.prepare(&board, &store, &Boot { chain: Some("iboot"), keys, im4m: own_manifest.as_deref() })?;
     firmware.check_restore(&m1n1, two_stage.then_some(&stub[..]))?;
     firmware.check_acquisition()?;
 
