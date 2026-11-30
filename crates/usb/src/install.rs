@@ -24,6 +24,8 @@ pub const PROTOCOL: u8 = 0x01;
 pub const VERSION: u64 = 1;
 /// The largest payload of one message.
 pub const MAX_PAYLOAD: usize = 1 << 20;
+/// The largest bulk OUT transfer used to carry a framed message.
+pub const TRANSFER_MAX: usize = 128 << 10;
 /// How long the device may stay silent before the link counts as lost; it
 /// sends a heartbeat every second. Generous, because a slow board (the iPhone
 /// 5, one CPU, a kernel that polls its NAND) may run its heartbeat late.
@@ -304,7 +306,10 @@ impl Session {
         let (heard, started) = (self.heard.clone(), Instant::now());
         let alive = move || heard.lock().unwrap().elapsed() < SILENCE && started.elapsed() < STALLED;
         if !compat() {
-            return self.out.write(&message, &alive).map_err(|f| usb(action, f));
+            for piece in message.chunks(TRANSFER_MAX) {
+                self.out.write(piece, &alive).map_err(|f| usb(action, f))?;
+            }
+            return Ok(());
         }
         // Receivers before they read whole transfers: the header and the
         // payload as transfers of their own (functionfs dropped the rest of a

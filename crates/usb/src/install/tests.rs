@@ -150,6 +150,20 @@ fn a_refused_plan_reports_its_code() {
 }
 
 #[test]
+fn one_mib_data_message_uses_bounded_transfers() {
+    let (host_tx, dev_rx) = mpsc::channel();
+    let (_dev_tx, host_rx) = mpsc::channel();
+    let mut session = Session::new(FakeOut(host_tx), FakeIn(host_rx));
+    let data: Vec<u8> = (0..MAX_PAYLOAD).map(|i| i as u8).collect();
+    session.send("stream", Type::Data, &data).unwrap();
+
+    let writes: Vec<_> = dev_rx.try_iter().collect();
+    assert!(writes.len() >= 8);
+    assert!(writes.iter().all(|piece| piece.len() <= TRANSFER_MAX));
+    assert_eq!(writes.concat(), frame(Type::Data, &data));
+}
+
+#[test]
 fn put_sends_the_file_in_messages_of_at_most_one_mib() {
     let (mut s, seen) = fake(ok());
     let data: Vec<u8> = (0..(MAX_PAYLOAD * 2 + 123)).map(|i| i as u8).collect();
