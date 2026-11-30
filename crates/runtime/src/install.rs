@@ -243,8 +243,10 @@ impl Worker {
                 }
             }),
         };
-        if let Err(e) = result {
-            self.report_failure(e);
+        match result {
+            // Picked up: what ended the old session is no longer the cause of anything.
+            Ok(()) => self.lost_to = None,
+            Err(e) => self.report_failure(e),
         }
     }
 
