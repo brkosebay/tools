@@ -460,15 +460,19 @@ mod usb_link {
             // a multiple of the endpoint's packet size, else "invalid argument".
             let packet = self.0.max_packet_size().max(1);
             let len = (MAX_PAYLOAD + HEADER).div_ceil(packet) * packet;
-            let done = self.0.transfer_blocking(Buffer::new(len), timeout);
-            // A read cancelled by its timeout may still have taken bytes off
-            // the wire (data that arrived as the cancel went out). Dropping
-            // them loses part of a message and the stream's framing with it.
-            if done.actual_len > 0 {
-                return Ok(done.buffer[..done.actual_len].to_vec());
+            // Reads stay queued and are never cancelled for a timeout: a read
+            // cancelled as a message arrived lost the start of that message
+            // and the stream's framing with it ("the install system sent a
+            // malformed message", iPhone 5, 2026-11-30). Two queued reads, so
+            // the device never waits for the next one to be submitted.
+            while self.0.pending() < 2 {
+                self.0.submit(Buffer::new(len));
             }
+            let Some(done) = self.0.wait_next_complete(timeout) else {
+                return Err(Fault::new(Kind::Timeout, "no data yet"));
+            };
             done.status?;
-            Ok(Vec::new())
+            Ok(done.buffer[..done.actual_len].to_vec())
         }
     }
 
