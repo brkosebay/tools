@@ -103,10 +103,12 @@ fn the_phones_layout_reads() {
     assert_eq!((data.extents[0].logical, data.extents[0].physical), (0, 180 * CHUNK));
     assert_eq!((data.extents[1].logical, data.extents[1].physical), (DATA_WRAP * CHUNK, 144 * CHUNK));
     // As it comes from iOS: six free chunks at the end, nothing near 8 GiB,
-    // and only 8 chunks of virtual room behind Data.
+    // and Data ends where iOS lets a partition end (eight chunks short of
+    // the media, lwvm::virtual_end): no virtual room for another entry.
     assert_eq!(lwvm::free_runs(&h, &s), vec![(947, 6)]);
-    assert_eq!(lwvm::virtual_room(&s).1 / CHUNK, 8);
-    assert_eq!(lwvm::free_space(&h, &s), vec![(947, 6)]);
+    assert_eq!(s.partitions[1].end, lwvm::virtual_end(&s));
+    assert_eq!(lwvm::virtual_room(&s).1, 0);
+    assert_eq!(lwvm::free_space(&h, &s), vec![]);
 }
 
 #[test]
@@ -119,12 +121,21 @@ fn a_released_data_tail_leaves_two_runs() {
     let s = lwvm::parse(&h, &h, Some(MEDIA)).unwrap();
     assert_eq!(s.partitions[1].extents.len(), 1, "what is left of Data lies in one piece");
     assert_eq!(lwvm::free_space(&h, &s), vec![(180 + keep, 512), (144, 36)]);
-    // Both Linux entries fit: the boot partition in the small run, the root in the big one.
+    // Both Linux entries fit: the boot partition in the small run, the root in
+    // the big one up to the virtual space iOS allows: Data gave up 542
+    // chunks of it, the boot partition takes 32, and System's range ends
+    // partway into a chunk, so the root gets 509 (not 512).
     let (boot, made) = lwvm::allocate(&h, &h, "bc13c2ff-59e6-4262-a352-b275fd6f7172", "Boot", "aaaaaaaa-0000-4000-8000-000000000003", 144, 32).unwrap();
     assert_eq!(made.extents.len(), 1);
-    let (root, made) = lwvm::allocate_free(&boot, &boot, "aaaaaaaa-0000-4000-8000-000000000004", 180 + keep, 512).unwrap();
-    assert_eq!((made.number, made.bytes), (4, 512 * CHUNK));
-    assert_eq!(lwvm::parse(&root, &root, Some(MEDIA)).unwrap().partitions.len(), 4);
+    let id = "aaaaaaaa-0000-4000-8000-000000000004";
+    let room = lwvm::virtual_room(&lwvm::parse(&boot, &boot, Some(MEDIA)).unwrap()).1 / CHUNK;
+    assert_eq!(room, 509);
+    assert!(lwvm::allocate_free(&boot, &boot, id, 180 + keep, room + 1).is_err(), "past iOS's limit");
+    let (root, made) = lwvm::allocate_free(&boot, &boot, id, 180 + keep, room).unwrap();
+    assert_eq!((made.number, made.bytes), (4, room * CHUNK));
+    let after = lwvm::parse(&root, &root, Some(MEDIA)).unwrap();
+    assert_eq!(after.partitions.len(), 4);
+    assert!(after.partitions.iter().all(|p| p.end <= lwvm::virtual_end(&after)));
 }
 
 /// The phone's own header, where `ORCHARD_N42_LWVM` names it: the made-up

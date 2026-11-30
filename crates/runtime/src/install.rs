@@ -296,7 +296,13 @@ impl Worker {
         });
         let info = session.info()?;
         if info.ecid.as_deref().map(crate::ecid_key).as_deref() != Some(device.id.0.as_str()) || !same_board(&info.board, &device.board) {
-            return Err(Fail::Other(Error::new(Code::Format, "the install system answers for another device")));
+            return Err(Fail::Other(Error::new(
+                Code::Format,
+                format!(
+                    "the install system answers for another device (it says ECID {:?} board {:?}; this is ECID {} board {})",
+                    info.ecid, info.board, device.id.0, device.board
+                ),
+            )));
         }
         self.usb = Some(usb.clone());
         self.session = Some(session);

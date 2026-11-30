@@ -41,24 +41,44 @@ fn headers_read_as_python_reads_them() {
         theirs.as_object_mut().unwrap().remove("header_sha256");
         assert_eq!(snapshot(&read), theirs, "{name}");
         assert_eq!(pairs(&lwvm::free_runs(header, &read)), want["free_runs"], "{name}");
-        assert_eq!(json!([lwvm::virtual_room(&read).0, lwvm::virtual_room(&read).1]), want["virtual_room"], "{name}");
-        assert_eq!(pairs(&lwvm::free_space(header, &read)), want["free_space"], "{name}");
+        // Python gave a new entry the virtual space up to the media's end; iOS
+        // allows eight chunks less (lwvm::virtual_end), so the room and the
+        // free space part from Python's: none left on the full medium, 345
+        // chunks rather than 352 on the shrunk one.
+        let (begin, room) = lwvm::virtual_room(&read);
+        assert_eq!(begin, want["virtual_room"][0].as_u64().unwrap(), "{name}");
+        let ios_room = lwvm::virtual_end(&read).saturating_sub(begin);
+        assert_eq!(room, ios_room, "{name}");
+        let free_space = pairs(&lwvm::free_space(header, &read));
+        match name {
+            "full" => assert_eq!((room, free_space), (0, json!([])), "{name}"),
+            _ => assert_eq!((room / read.chunk_bytes, free_space), (345, json!([[601, 345]])), "{name}"),
+        }
     }
 }
 
 #[test]
-fn a_new_linux_entry_is_the_header_python_writes() {
+fn a_new_linux_entry_is_the_header_python_writes_within_ios_room() {
     let want = &expected()["allocate"];
-    let (header, made) = lwvm::allocate_free(
-        SHRUNK,
-        SHRUNK,
-        want["uuid"].as_str().unwrap(),
-        want["first"].as_u64().unwrap(),
-        want["chunks"].as_u64().unwrap(),
-    )
-    .unwrap();
-    assert!(header == ALLOCATED, "the new header differs from Python's");
-    assert_eq!(partition(&made), want["partition"]);
+    let (uuid, first) = (want["uuid"].as_str().unwrap(), want["first"].as_u64().unwrap());
+    // Python's entry (352 chunks) ends past what iOS allows: iOS would fail
+    // the whole header and wait for its root device.
+    assert!(lwvm::allocate_free(SHRUNK, SHRUNK, uuid, first, want["chunks"].as_u64().unwrap()).is_err());
+    let after = lwvm::parse(ALLOCATED, ALLOCATED, None).unwrap();
+    assert!(after.partitions.last().unwrap().end > lwvm::virtual_end(&after));
+    // The same entry over the 345 chunks iOS allows: Python's header but for
+    // the entry's end, its last seven chunks (free again) and the checksum.
+    let (header, made) = lwvm::allocate_free(SHRUNK, SHRUNK, uuid, first, 345).unwrap();
+    let mine = lwvm::parse(&header, &header, None).unwrap();
+    assert!(mine.partitions.iter().all(|p| p.end <= lwvm::virtual_end(&mine)));
+    let mut theirs = want["partition"].clone();
+    let chunk = mine.chunk_bytes;
+    theirs["end"] = json!(theirs["begin"].as_u64().unwrap() + 345 * chunk);
+    theirs["bytes"] = json!(345 * chunk);
+    theirs["extents"][0]["bytes"] = json!(345 * chunk);
+    assert_eq!(partition(&made), theirs);
+    let differ: Vec<usize> = (0..lwvm::HEADER_BYTES).filter(|&i| header[i] != ALLOCATED[i]).collect();
+    assert!(differ.iter().all(|&i| (0x2c..0x30).contains(&i) || (0x200 + 2 * 0x80 + 0x28..0x200 + 2 * 0x80 + 0x30).contains(&i) || i >= 0x800));
 }
 
 #[test]
