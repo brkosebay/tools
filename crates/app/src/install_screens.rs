@@ -223,10 +223,12 @@ enum OmarchyNote {
 fn split_bar(layout: &Layout, omarchy_gb: f32, note: OmarchyNote, draggable: Option<(&gpui::FocusHandle, bool)>, cx: &mut Context<Installer>) -> impl IntoElement {
     let total = layout.total_gb.max(1) as f32;
     let ipados_w = SPLIT_WIDTH * (total - omarchy_gb) / total;
-    // The used part keeps its true size; the label is clipped when the
-    // divider comes close (the flow never lets iPadOS go below what it uses).
     let used_w = (SPLIT_WIDTH * layout.ipados_used_gb as f32 / total - 24.).max(0.);
     let used_label = if layout.ipados_used_gb as f32 / total > 0.85 { c(FAINT) } else { c(MUTED) };
+    let mut used_note = format!("{} GB used", layout.ipados_used_gb);
+    if layout.ipados_min_gb > layout.ipados_used_gb {
+        used_note.push_str(&format!(", can shrink to {} GB", layout.ipados_min_gb));
+    }
     let ipados = div()
         .h_full()
         .w(px(ipados_w))
@@ -240,8 +242,7 @@ fn split_bar(layout: &Layout, omarchy_gb: f32, note: OmarchyNote, draggable: Opt
         .bg(c(0x1f2335))
         .border_1()
         .border_color(c(PANEL_LINE))
-        .child(div().w(px(used_w)).h(px(32.)).flex_none().bg(c(LINE)))
-        .child(div().flex_none().font_family(MONO).text_size(px(11.)).text_color(used_label).whitespace_nowrap().child(format!("{} GB used", layout.ipados_used_gb)));
+        .child(div().w(px(used_w)).h(px(32.)).flex_none().bg(c(LINE)));
     let mut omarchy = div().flex_1().min_w(px(0.)).h_full().overflow_hidden().flex().flex_row().items_center().justify_end().px(px(12.));
     if omarchy_gb > 0. {
         omarchy = omarchy.bg(linear_gradient(270., linear_color_stop(c(BLUE), 0.), linear_color_stop(c(0xbb9af7), 1.)));
@@ -296,7 +297,29 @@ fn split_bar(layout: &Layout, omarchy_gb: f32, note: OmarchyNote, draggable: Opt
                 cx.notify();
             }));
     }
-    bar
+    div().w_full().flex().flex_col().gap(px(8.)).child(bar)
+        .child(div().font_family(MONO).text_size(px(11.)).text_color(used_label).child(used_note))
+}
+
+fn snapshot_offer(layout: &Layout, removing: bool, cx: &mut Context<Installer>) -> Option<Div> {
+    if removing {
+        return Some(paragraph("Removing the snapshot…"));
+    }
+    let snapshot = layout.removable_snapshot()?;
+    let held = (snapshot.held_bytes? as f64 / 1e9).round() as u64;
+    let what = format!(
+        "iPadOS keeps an older copy of its system (snapshot {}) that holds {held} GB. Without it, {} can have up to about {} GB.",
+        snapshot.name, sys(), snapshot.max_omarchy_gb_without
+    );
+    Some(div().w_full().flex().flex_col().gap(px(6.))
+        .child(paragraph(orchard_flow::for_device(&what)))
+        .child(paragraph(orchard_flow::for_device("Removing it means a jailbreak's \"restore root filesystem\" no longer works; iPadOS itself keeps running.")))
+        .child(actions().child(secondary("remove-snapshot", "Remove snapshot", 16., 9., Event::RemoveSnapshot, cx))))
+}
+
+fn split_problem(problem: &str) -> Div {
+    let line = orchard_flow::for_device(&format!("Your iPad didn't split the storage: {problem}"));
+    div().ml(px(16.)).flex_1().min_w(px(0.)).text_size(px(13.)).line_height(px(19.)).text_color(c(RED)).child(line)
 }
 
 fn split_subtitle() -> String {
@@ -305,7 +328,8 @@ fn split_subtitle() -> String {
 
 /// 2.2 / 2.2b / 2.3: choose the split.
 #[allow(clippy::too_many_arguments)]
-fn choose_split(layout: &Layout, shown_gb: f32, approved: bool, connected: bool, stuck: bool, problem: Option<&str>, focus: &gpui::FocusHandle, ring: bool, cx: &mut Context<Installer>) -> Div {
+fn choose_split(layout: &Layout, shown_gb: f32, approved: bool, flow: &orchard_flow::Flow, stuck: bool, focus: &gpui::FocusHandle, ring: bool, cx: &mut Context<Installer>) -> Div {
+    let connected = flow.companion;
     let max = layout.max_omarchy_gb();
     let replaces = !layout.outside.is_empty();
     let little = max < orchard_flow::RECOMMENDED_OMARCHY_GB;
@@ -316,7 +340,8 @@ fn choose_split(layout: &Layout, shown_gb: f32, approved: bool, connected: bool,
         .gap(px(12.))
         .child(split_labels(layout.total_gb - shown_gb.round() as u32, shown_gb.round() as u32))
         .child(split_bar(layout, shown_gb, if replaces { OmarchyNote::Replaces } else { OmarchyNote::None }, Some((focus, ring)), cx));
-    let mut col = div().w_full().flex().flex_col().gap(px(22.)).child(header("Split the storage", split_subtitle(), TITLE)).child(slider);
+    let mut col = div().w_full().flex().flex_col().gap(px(22.)).child(header("Split the storage", split_subtitle(), TITLE)).child(slider)
+        .children(snapshot_offer(layout, flow.removing_snapshot, cx));
     if little {
         col = col.child(notice(
             orchard_flow::for_device(&format!("iPadOS can only spare {max} GB")).to_owned(),
@@ -327,7 +352,7 @@ fn choose_split(layout: &Layout, shown_gb: f32, approved: bool, connected: bool,
     // With partitions to erase, Continue opens the confirmation dialog (the
     // red list and the backup approval live there, as on install).
     let label = if replaces { "Continue" } else { "Split storage" };
-    let ready = if replaces { connected } else { approved && connected };
+    let ready = connected && !flow.removing_snapshot && (replaces || approved);
     let mut buttons = actions().w_full().child(gated("split", label, ready, Event::Continue, cx));
     if little && connected {
         buttons = buttons.child(secondary("check-again", "Check again", 16., 9., Event::Retry, cx));
@@ -337,10 +362,8 @@ fn choose_split(layout: &Layout, shown_gb: f32, approved: bool, connected: bool,
         // Not back after 20 s: the USB link is stuck; a replug clears it.
         let (line, color) = if stuck { (orchard_flow::for_device(STUCK_LINE), AMBER) } else { ("Reconnecting…", MUTED) };
         buttons = buttons.child(div().ml(px(16.)).flex_1().min_w(px(0.)).text_size(px(13.)).line_height(px(19.)).text_color(c(color)).child(line));
-    } else if let Some(problem) = problem {
-        // Why the last split didn't happen (the iPad's own words).
-        let line = orchard_flow::for_device(&format!("Your iPad didn't split the storage: {problem}")).to_owned();
-        buttons = buttons.child(div().ml(px(16.)).flex_1().min_w(px(0.)).text_size(px(13.)).line_height(px(19.)).text_color(c(RED)).child(line));
+    } else if let Some(problem) = flow.split_problem.as_deref() {
+        buttons = buttons.child(split_problem(problem));
     }
     if replaces {
         col.child(buttons)
@@ -395,7 +418,7 @@ pub fn split_erase_dialog(layout: &Layout, approved: bool, connected: bool, stuc
 }
 
 /// 2.2c: not enough free space.
-fn no_room(layout: &Layout, cx: &mut Context<Installer>) -> Div {
+fn no_room(layout: &Layout, flow: &orchard_flow::Flow, cx: &mut Context<Installer>) -> Div {
     let free = layout.max_omarchy_gb();
     let subtitle = orchard_flow::for_device(&format!(
         "{} needs at least {MIN_OMARCHY_GB} GB, and iPadOS only has {free} GB free right now. Delete some apps or files on your iPad, then check again.",
@@ -409,7 +432,9 @@ fn no_room(layout: &Layout, cx: &mut Context<Installer>) -> Div {
         .gap(px(22.))
         .child(header(orchard_flow::for_device("Not enough free space on your iPad"), subtitle, TITLE))
         .child(div().w_full().flex().flex_col().gap(px(12.)).child(split_labels(layout.total_gb, 0)).child(split_bar(layout, 0., OmarchyNote::Needs, None, cx)))
-        .child(actions().child(primary("check-again", "Check again", 18., 9., Event::Retry, cx)))
+        .children(snapshot_offer(layout, flow.removing_snapshot, cx))
+        .child(actions().child(primary("check-again", "Check again", 18., 9., Event::Retry, cx))
+            .children(flow.split_problem.as_deref().map(split_problem)))
 }
 
 /// The split's three steps (2.4, 2.4b, 2.5): done, now, later.
@@ -1255,15 +1280,13 @@ pub fn text_column(installer: &mut Installer, cx: &mut Context<Installer>) -> Op
         State::ChooseSplit { layout, omarchy_gb, approved, .. } => {
             installer.layout = Some(layout.clone());
             if layout.max_omarchy_gb() < MIN_OMARCHY_GB {
-                no_room(layout, cx).into_any_element()
+                no_room(layout, &installer.flow, cx).into_any_element()
             } else {
                 // While dragging, the window's own position; else the flow's.
                 let shown = installer.drag.as_ref().map(|d| d.value).unwrap_or(*omarchy_gb as f32);
                 let (focus, ring) = (installer.slider_focus.clone(), installer.slider_ring);
-                let connected = installer.flow.companion;
-                let problem = installer.flow.split_problem.clone();
                 let stuck = installer.link_stuck();
-                choose_split(layout, shown, *approved, connected, stuck, problem.as_deref(), &focus, ring, cx).into_any_element()
+                choose_split(layout, shown, *approved, &installer.flow, stuck, &focus, ring, cx).into_any_element()
             }
         }
         State::Splitting { link, reopened, omarchy_gb, .. } => {
