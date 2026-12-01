@@ -14,6 +14,11 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 - On Linux, allowing USB access no longer fails when the desktop's password
   dialog can't authorise (WSL, sessions without a polkit agent): the terminal's
   sudo asks instead. On WSL it asks there right away.
+- A board that enters kDFU from its own jailbroken iOS (the iPhone 5)
+  is taken there by the installer and the launcher: kloader over SSH,
+  then the ibss route, asking for iOS's root password where no key
+  signs in (`--kloader`, `--ios-key`, `--ios-password-file`,
+  `--no-kloader`).
 
 ## [0.3.12] - 2026-12-01
 
