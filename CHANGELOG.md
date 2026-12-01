@@ -14,6 +14,10 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 - On Linux, allowing USB access no longer fails when the desktop's password
   dialog can't authorise (WSL, sessions without a polkit agent): the terminal's
   sudo asks instead. On WSL it asks there right away.
+- An install to a slow device no longer stops when the device takes long
+  to write what it was sent: the stream waits while the device keeps
+  sending heartbeats (up to 10 minutes per message), and messages are no
+  longer lost or cut off at a read timeout.
 
 ## [0.3.12] - 2026-12-01
 
