@@ -16,7 +16,7 @@ use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const CLASS: u8 = 0xff;
 pub const SUBCLASS: u8 = 0x4f;
@@ -29,6 +29,8 @@ const REQUEST: usize = 28;
 const REQUEST_MAGIC: u32 = 0x2560_9513;
 const REPLY_MAGIC: u32 = 0x6744_6698;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+/// How often a waiting write checks that it may wait longer.
+const WRITE_SLICE: Duration = Duration::from_secs(1);
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 /// The most one request may ask for; the device holds the kernel lower.
 const MAX_REQUEST: u32 = 32 << 20;
@@ -268,13 +270,19 @@ fn answer(disk: &Disk, r: &Request) -> Option<Vec<u8>> {
     })
 }
 
+/// A write's `alive` for the disk program: it shows life for `limit` from now.
+fn within(limit: Duration) -> impl Fn() -> bool {
+    let start = Instant::now();
+    move || start.elapsed() < limit
+}
+
 /// One session over an opened link: Hello, then answers until the link goes
 /// or the device lets the disk go.
 pub(crate) fn serve_link(disk: &Disk, mut out: impl Outbound, input: impl Inbound) -> End {
     let lost = |fault: Fault| End::Lost(Error { action: "serve the disk", kind: fault.kind, detail: fault.detail });
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || reader(input, tx));
-    if let Err(f) = out.write(&hello(disk), WRITE_TIMEOUT) {
+    if let Err(f) = out.write(&hello(disk), &within(WRITE_TIMEOUT)) {
         return lost(f);
     }
     match rx.recv_timeout(HELLO_TIMEOUT) {
@@ -296,7 +304,7 @@ pub(crate) fn serve_link(disk: &Disk, mut out: impl Outbound, input: impl Inboun
         // which never fills its last packet, so the device's read ends with it.
         match answer(disk, &request) {
             Some(bytes) => {
-                if let Err(f) = out.write(&bytes, WRITE_TIMEOUT) {
+                if let Err(f) = out.write(&bytes, &within(WRITE_TIMEOUT)) {
                     return lost(f);
                 }
             }
@@ -327,7 +335,7 @@ struct SocketOut(std::os::unix::net::UnixStream);
 struct SocketIn(std::os::unix::net::UnixStream);
 
 impl Outbound for SocketOut {
-    fn write(&mut self, data: &[u8], _: Duration) -> Result<(), Fault> {
+    fn write(&mut self, data: &[u8], _: &dyn Fn() -> bool) -> Result<(), Fault> {
         use std::io::Write;
         self.0.write_all(data).map_err(|e| Fault::new(Kind::Disconnected, e.to_string()))
     }
@@ -365,8 +373,18 @@ mod usb_link {
     pub struct UsbIn(nusb::Endpoint<Bulk, In>);
 
     impl Outbound for UsbOut {
-        fn write(&mut self, data: &[u8], timeout: Duration) -> Result<(), Fault> {
-            let done = self.0.transfer_blocking(data.to_vec().into(), timeout);
+        fn write(&mut self, data: &[u8], alive: &dyn Fn() -> bool) -> Result<(), Fault> {
+            self.0.submit(data.to_vec().into());
+            let done = loop {
+                if let Some(done) = self.0.wait_next_complete(WRITE_SLICE) {
+                    break done;
+                }
+                if !alive() {
+                    self.0.cancel_all();
+                    while self.0.wait_next_complete(WRITE_SLICE).is_none() {}
+                    return Err(Fault::new(Kind::Timeout, "the device's disk program stopped taking data"));
+                }
+            };
             done.status?;
             if done.actual_len != data.len() {
                 return Err(Fault::unexpected("incomplete write to the device's disk program"));

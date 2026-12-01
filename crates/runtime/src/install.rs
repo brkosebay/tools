@@ -51,7 +51,7 @@ pub enum Job {
 /// Starts the worker; jobs go in, flow events come out.
 pub fn spawn(executor: Executor, events: Sender<Event>) -> Sender<Job> {
     let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || Worker { executor, events, usb: None, session: None, device: None, gpt: None, protocol_retried: false, silence_retried: false, current: None, disk: None }.run(rx));
+    std::thread::spawn(move || Worker { executor, events, usb: None, session: None, device: None, gpt: None, protocol_retried: false, silence_retried: false, lost_to: None, current: None, disk: None }.run(rx));
     tx
 }
 
@@ -67,6 +67,9 @@ struct Worker {
     protocol_retried: bool,
     /// Likewise after the install system went silent.
     silence_retried: bool,
+    /// What ended the session the fresh one replaced: the cause to report if
+    /// the fresh session fails too (its own error is then only what followed).
+    lost_to: Option<String>,
     /// The plan or start job running, to run again on a fresh session that
     /// finds nothing written yet (the old one broke before the plan landed).
     current: Option<Interrupted>,
@@ -147,11 +150,13 @@ impl Worker {
             // Silent while still on USB: one fresh session, then it is reported
             // (a cable pulled shows up on USB by itself; the device keeps going).
             Fail::Proto(Failure::Usb(e)) if e.kind == orchard_usb::Kind::Timeout => {
+                eprintln!("{} install: the session timed out: {e}", stamp());
                 self.session = None;
                 if self.silence_retried {
-                    self.send(Event::InstallRefused("the install system stopped answering".into()));
+                    self.send(Event::InstallRefused(format!("the install system stopped answering: {e}")));
                 } else {
                     self.silence_retried = true;
+                    self.lost_to = Some(e.to_string());
                     self.reopen();
                 }
             }
@@ -171,6 +176,7 @@ impl Worker {
                     self.send(Event::InstallRefused(format!("the connection to the install system broke: {f}")));
                 } else {
                     self.silence_retried = true;
+                    self.lost_to = Some(f.to_string());
                     self.reopen();
                 }
             }
@@ -201,7 +207,14 @@ impl Worker {
             }
             e => {
                 eprintln!("install: {e}");
-                self.send(Event::InstallRefused(e.to_string()));
+                // After a lost session, the first failure is the cause.
+                match self.lost_to.take() {
+                    Some(first) => {
+                        eprintln!("install: the session before this one was lost: {first}");
+                        self.send(Event::InstallRefused(format!("{first}; picking the install up again failed: {e}")));
+                    }
+                    None => self.send(Event::InstallRefused(e.to_string())),
+                }
             }
         }
     }
@@ -230,8 +243,10 @@ impl Worker {
                 }
             }),
         };
-        if let Err(e) = result {
-            self.report_failure(e);
+        match result {
+            // Picked up: what ended the old session is no longer the cause of anything.
+            Ok(()) => self.lost_to = None,
+            Err(e) => self.report_failure(e),
         }
     }
 
@@ -501,9 +516,14 @@ impl Worker {
         self.write_plan(account)?;
         // Anything the plan needs that isn't on the device yet (a resumed install).
         self.stage()?;
-        let secrets = json!({"password": account.password, "pin": account.pin}).to_string().into_bytes();
-        let sha = sha256(&secrets);
-        self.session()?.put(SECRETS, secrets.len() as u64, &sha, &mut secrets.as_slice())?;
+        // The secrets likewise: after a cut-off stream the device holds them
+        // (it starts no stream without them) and takes no Put any more, only
+        // the stream again from its start.
+        if !self.session()?.info()?.staged.iter().any(|f| f == SECRETS) {
+            let secrets = json!({"password": account.password, "pin": account.pin}).to_string().into_bytes();
+            let sha = sha256(&secrets);
+            self.session()?.put(SECRETS, secrets.len() as u64, &sha, &mut secrets.as_slice())?;
+        }
         self.stream()
     }
 

@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 
 struct FakeOut(Sender<Vec<u8>>);
 impl Outbound for FakeOut {
-    fn write(&mut self, data: &[u8], _: Duration) -> Result<(), Fault> {
+    fn write(&mut self, data: &[u8], _: &dyn Fn() -> bool) -> Result<(), Fault> {
         self.0.send(data.to_vec()).map_err(|_| Fault::new(Kind::Disconnected, "fake gone"))
     }
 }
@@ -147,6 +147,20 @@ fn a_refused_plan_reports_its_code() {
         Err(Failure::Refused(r)) => assert_eq!(r.code, "layout-changed"),
         other => panic!("{other:?}"),
     }
+}
+
+#[test]
+fn one_mib_data_message_uses_bounded_transfers() {
+    let (host_tx, dev_rx) = mpsc::channel();
+    let (_dev_tx, host_rx) = mpsc::channel();
+    let mut session = Session::new(FakeOut(host_tx), FakeIn(host_rx));
+    let data: Vec<u8> = (0..MAX_PAYLOAD).map(|i| i as u8).collect();
+    session.send("stream", Type::Data, &data).unwrap();
+
+    let writes: Vec<_> = dev_rx.try_iter().collect();
+    assert!(writes.len() >= 8);
+    assert!(writes.iter().all(|piece| piece.len() <= TRANSFER_MAX));
+    assert_eq!(writes.concat(), frame(Type::Data, &data));
 }
 
 #[test]
