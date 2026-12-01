@@ -14,6 +14,10 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 - On Linux, allowing USB access no longer fails when the desktop's password
   dialog can't authorise (WSL, sessions without a polkit agent): the terminal's
   sudo asks instead. On WSL it asks there right away.
+- Installing on the 32-bit boards' LwVM disks (first tried on the
+  iPhone 5) puts the boot partition into another free run where that
+  leaves the root more room, keeps every partition inside the space iOS
+  accepts, and recognises their install system by its Apple board name.
 
 ## [0.3.12] - 2026-12-01
 
