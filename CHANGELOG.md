@@ -14,6 +14,9 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 - On Linux, allowing USB access no longer fails when the desktop's password
   dialog can't authorise (WSL, sessions without a polkit agent): the terminal's
   sudo asks instead. On WSL it asks there right away.
+- On iOS 12 to 14, the way into DFU mode for the split starts from iOS
+  itself instead of recovery mode, where checkra1n reset an iPhone 7
+  every time.
 
 ## [0.3.12] - 2026-12-01
 
