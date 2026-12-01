@@ -203,7 +203,14 @@ pub fn payload(m1n1: &[u8], logo: Option<&[u8]>, boot: &BootFiles, add_on: &[u8]
     initramfs.resize(initramfs.len().next_multiple_of(4), 0);
     initramfs.extend_from_slice(add_on);
     let dtbs = [boot.tree.as_slice()];
-    let linux = Linux { kernel: &boot.kernel, dtbs: &dtbs, initramfs: Some(&initramfs), bootargs: Some(BOOT_ARGS), logo };
+    // ORCHARD_EXTRA_BOOTARGS: more of the kernel's command line for the install
+    // system, for debugging a device (e.g. earlycon=pram for a log that
+    // outlives a watchdog reset).
+    let bootargs = match std::env::var("ORCHARD_EXTRA_BOOTARGS") {
+        Ok(extra) if !extra.trim().is_empty() => format!("{BOOT_ARGS} {}", extra.trim()),
+        _ => BOOT_ARGS.to_owned(),
+    };
+    let linux = Linux { kernel: &boot.kernel, dtbs: &dtbs, initramfs: Some(&initramfs), bootargs: Some(&bootargs), logo };
     pack::m1n1(m1n1, Some(&linux))
 }
 
