@@ -535,18 +535,12 @@ struct DeviceFile {
     support: SupportSection,
     #[serde(default)]
     features: toml::Table,
-    #[serde(default)]
-    boot: BootSection,
 }
 
 #[derive(Deserialize, Default)]
 struct BootSection {
     #[serde(default)]
     entries: Vec<String>,
-}
-
-#[derive(Deserialize, Default)]
-struct BootSection {
     #[serde(default)]
     methods: Vec<String>,
 }
