@@ -64,6 +64,7 @@ anything else, or a wrong token, closes the connection.
 {"hello": {"token": "…", "protocol": 1}}
 {"snapshot": {}}
 {"split": {"apfs_bytes": 64000000000, "revision": "…", "replacing": ["…"]}}
+{"remove_snapshot": {"revision": "…", "name": "orig-fs"}}
 {"ping": {}}
 {"log": {}}
 ```
@@ -76,7 +77,11 @@ Answers are `{"ok": …}` or `{"error": {"message": "…"}}`.
 - `snapshot` → `{"layout": …, "operation": … | null}`: resize-apfs's
   `StorageLayout` and `Operation` as its engine reports them (dates as
   seconds since 2001, Swift's default). `layout.revision` names this exact
-  layout.
+  layout. `layout.systemSnapshot` (iOS 12 to 14) is iOS's system snapshot
+  as the engine reads it: `name`, `present`, `removable`, `heldBytes` (how
+  much it raises `minimumContainerBytes`), and `mountedAsSystem` and
+  `restartPending` where set. Absent where there is none to manage (iOS 15
+  and later), and until the engine's first scan of the disk.
 - `split` → the operation started, as in `snapshot`. Shrinks the APFS
   container to `apfs_bytes` and leaves the space after it unallocated; the
   installer's plan makes the Linux partitions later. Refused unless
@@ -85,6 +90,16 @@ Answers are `{"ok": …}` or `{"error": {"message": "…"}}`.
   approved erasing on the split screen. It must name exactly all of them;
   the split removes their GPT entries in its verified GPT write, so it
   always leaves iPadOS and free space after it (resize-apfs's plan).
+- `remove_snapshot` → the storage read again afterwards, as in `snapshot`,
+  with APFS's new minimum. Removes the system snapshot `name` (checkra1n's
+  `orig-fs`) with resize-apfs's engine, as the Resize APFS app does; a
+  jailbreak's "restore root filesystem" can no longer go back to it. Refused
+  unless `revision` is the current layout's and `layout.systemSnapshot`
+  names it as present and removable, and while an operation runs. A live
+  system volume mounted read-only (checkra1n 0.12.4) is remounted writable
+  first; the device doesn't restart. Can take a while: the engine reads the
+  disk twice and asks APFS's minimum anew. A helper older than this request
+  answers `Unknown request.`; the installer then offers no removal.
 - `log` → `{"text": "…"}`: the last 64 KiB of the helper's log (see the
   table above), with seconds since the helper started.
   The installer saves it after connecting, to see where the time between
