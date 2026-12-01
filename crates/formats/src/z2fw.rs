@@ -106,6 +106,17 @@ fn valid_z2_packet(packet: &[u8]) -> bool {
         && sum(&packet[12..packet.len() - 4]) == from_xe32(&packet[packet.len() - 4..])
 }
 
+/// Extract a complete HBPP DATA packet for drivers that apply calibration themselves.
+pub fn raw_z2_packet(p: &Profile, key: &str) -> Result<Vec<u8>> {
+    let packet = p.profile.get(key).and_then(Value::as_data).ok_or(Error(
+        "touch profile has no packet data at the requested key",
+    ))?;
+    if !valid_z2_packet(packet) {
+        return Err(Error("bad Z2 boot packet"));
+    }
+    Ok(packet.to_vec())
+}
+
 /// `z2fw-from-mtprops@1`: one preconstructed HBPP packet with a config.
 pub fn from_packet(
     p: &Profile,

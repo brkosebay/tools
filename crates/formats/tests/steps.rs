@@ -32,6 +32,12 @@ fn the_n1_controllers_packets() {
     let mtprops = input("n1.mtprops");
     let profile = |name: &str| Profile::from_mtprops(&mtprops, name).unwrap();
     assert_eq!(
+        sha256(&z2fw::raw_z2_packet(&profile("One,1"), "Constructed Firmware").unwrap()),
+        "b7d34e587119ac978855d8ed77d91fde4377881d7f14181acad321a44c0a91f6"
+    );
+    assert!(z2fw::raw_z2_packet(&profile("Two,1"), "Constructed Firmware").is_err());
+    assert!(z2fw::raw_z2_packet(&profile("One,1"), "Missing").is_err());
+    assert_eq!(
         sha256(&z2fw::from_z2_packet_n1(&profile("One,1"), &BOARD).unwrap()),
         "29fa23f469e51315bf9ea8c0508a407e2fa8f3a3e21bbf7a03d99e2d22417f1f"
     );
