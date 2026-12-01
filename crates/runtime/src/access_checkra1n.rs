@@ -77,6 +77,11 @@ fn not_running(error: &Error) -> bool {
 fn start_ios(executor: &Executor) -> Result<String> {
     let (pin, release) = crate::flags::checkra1n_pin().ok_or_else(|| Error::new(Code::NotFound, "checkra1n publishes no build for this computer"))?;
     let checkra1n = executor.palera1n(pin, release)?;
+    // ORCHARD_CHECKRA1N_ACCESS: another checkra1n for this route. The pinned
+    // 0.1337.3 started iOS 14.1 on an iPhone 7 with its kernel patches but
+    // without its SSH server (2026-11-30); resize-apfs's own route pins
+    // 0.12.4, the last release for iOS 12 to 14.
+    let checkra1n = std::env::var_os("ORCHARD_CHECKRA1N_ACCESS").map(PathBuf::from).unwrap_or(checkra1n);
     let (log, log_path) = executor.log_file("checkra1n")?;
     // On an Apple Silicon Mac the x86_64 slice runs, under Rosetta: the arm64
     // slice of checkra1n 0.1337.3 resets an iPhone 7 at the checkm8 trigger
