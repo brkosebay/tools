@@ -14,6 +14,11 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 - On Linux, allowing USB access no longer fails when the desktop's password
   dialog can't authorise (WSL, sessions without a polkit agent): the terminal's
   sudo asks instead. On WSL it asks there right away.
+- On iOS 12 to 14, a system snapshot a jailbreak left (`orig-fs`) no
+  longer makes the split silently small: the split screen says how much
+  it holds and offers to remove it (`--remove-snapshot` on the command
+  line). iPadOS keeps running; a jailbreak's "restore root filesystem"
+  no longer works afterwards.
 
 ## [0.3.12] - 2026-12-01
 
