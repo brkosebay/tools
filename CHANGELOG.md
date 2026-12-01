@@ -14,6 +14,9 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 - On Linux, allowing USB access no longer fails when the desktop's password
   dialog can't authorise (WSL, sessions without a polkit agent): the terminal's
   sudo asks instead. On WSL it asks there right away.
+- On a Mac with Apple silicon, checkra1n runs as its Intel build under
+  Rosetta, which started an iPhone 7 where the Apple silicon build reset
+  it.
 
 ## [0.3.12] - 2026-12-01
 
