@@ -295,7 +295,7 @@ impl Worker {
             let _ = events.send(event);
         });
         let info = session.info()?;
-        if info.ecid.as_deref().map(crate::ecid_key).as_deref() != Some(device.id.0.as_str()) || info.board != device.board {
+        if info.ecid.as_deref().map(crate::ecid_key).as_deref() != Some(device.id.0.as_str()) || !same_board(&info.board, &device.board) {
             return Err(Fail::Other(Error::new(Code::Format, "the install system answers for another device")));
         }
         self.usb = Some(usb.clone());
@@ -665,5 +665,22 @@ mod tests {
         assert_eq!(u.len(), 36);
         assert_eq!(&u[14..15], "4");
         assert!(matches!(&u[19..20], "8" | "9" | "a" | "b"));
+    }
+}
+
+/// The install system names its board from the device tree's first
+/// compatible string; the 32-bit boards' trees keep Apple's target name
+/// (`apple,n42ap`), the catalog the board's (`n42`).
+fn same_board(reported: &str, board: &str) -> bool {
+    reported == board || reported.strip_suffix("ap") == Some(board)
+}
+
+#[cfg(test)]
+mod same_board_tests {
+    #[test]
+    fn apple_target_names_are_the_board() {
+        assert!(super::same_board("n42ap", "n42"));
+        assert!(super::same_board("j71b", "j71b"));
+        assert!(!super::same_board("n41ap", "n42"));
     }
 }
