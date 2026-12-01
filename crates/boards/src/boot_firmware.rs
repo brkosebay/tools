@@ -400,6 +400,24 @@ impl Plan {
         Ok(Inputs::new(store, board, &self.recipe).get(name, MAX_IMAGE)?.bytes)
     }
 
+    /// The Apple device tree for an iBEC that takes plaintext IMG3 files.
+    pub fn plain_img3_devicetree(&self, board: &Board, store: &Store, keys: Option<&std::path::Path>) -> Result<Vec<u8>> {
+        let bytes = self.input(board, store, "DeviceTree")?;
+        let image = img3::Image::parse(&bytes).context("DeviceTree")?;
+        if !image.encrypted {
+            return Ok(bytes);
+        }
+        let member = member(&self.recipe, "DeviceTree")?;
+        let key = match Keys::new(keys, store.dir()).lookup(&self.recipe.ipsw.sha256, member, "img3")? {
+            Some(key) => key,
+            None => self.public_keys.get(member)
+                .ok_or_else(|| Error::new(Code::NotFound, "no firmware key for DeviceTree"))?
+                .decode("img3")?,
+        };
+        let tree = image.decode(Some(&key)).context("DeviceTree")?;
+        image.plain(&tree).context("DeviceTree")
+    }
+
     pub fn chain(&self) -> &str {
         &self.chain
     }

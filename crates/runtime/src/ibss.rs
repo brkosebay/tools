@@ -277,7 +277,11 @@ fn start_arm(
         return Err(Error::new(Code::NotFound, "the firmware's keys are not in the board data, and no tool of ours reads them from this chip").hint("give them with --keys FILE"));
     }
     let images = firmware.finish(store)?;
-    let devicetree = plan.input(board, store, "DeviceTree")?;
+    // A board entered through kDFU (its own jailbroken iOS runs a patched
+    // iBSS, without a PWND mark): that iBEC takes plaintext IMG3 files, so the
+    // Apple device tree goes decrypted with the firmware's key.
+    let kdfu = board.entries.iter().any(|e| e == "kdfu") && session.device().identity.pwned.is_none();
+    let devicetree = if kdfu { plan.plain_img3_devicetree(board, store, keys)? } else { plan.input(board, store, "DeviceTree")? };
 
     let mut recovery = into_ibec(session, &images, say)?;
     say("Sending the device tree");
