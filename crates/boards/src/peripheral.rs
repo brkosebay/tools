@@ -68,6 +68,9 @@ enum Step {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Touch {
+    RawPacket {
+        key: String,
+    },
     Packet {
         packet: String,
         load_address: u64,
@@ -285,6 +288,7 @@ fn run(
 fn touch(data: &[u8], profile: &str, kind: &Touch) -> Result<Vec<u8>> {
     let mtprops = || Profile::from_mtprops(data, profile);
     Ok(match kind {
+        Touch::RawPacket { key } => z2fw::raw_z2_packet(&mtprops()?, key)?,
         Touch::Packet {
             packet,
             load_address,
@@ -392,6 +396,23 @@ fn parse(raw: &catalog::Step, recipe: &Recipe) -> Result<Option<Step>> {
         })
     };
     let (step, expected): (Step, &[&str]) = match raw.name.as_str() {
+        "z2-packet-from-mtprops@1" => {
+            if raw.params.contains_key("key") {
+                (
+                    touch(Touch::RawPacket {
+                        key: string("key")?,
+                    })?,
+                    &["key", "profile"],
+                )
+            } else {
+                (
+                    touch(Touch::RawPacket {
+                        key: "Constructed Firmware".into(),
+                    })?,
+                    &["profile"],
+                )
+            }
+        }
         "z2fw-from-mtprops@1" => (
             touch(Touch::Packet {
                 packet: string("packet")?,

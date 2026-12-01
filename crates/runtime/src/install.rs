@@ -31,6 +31,13 @@ fn timed(what: &str, bytes: u64, started: std::time::Instant) {
     eprintln!("{} timing: {what}: {mb:.1} MB in {secs:.1} s ({:.1} MB/s)", stamp(), mb / secs.max(0.001));
 }
 
+/// A return to iOS needs the target ECID from USB or lockdown. On older phones
+/// the USB serial is a hashed UDID and the port alone cannot identify the phone.
+pub(crate) fn back_in_ios(watcher: &crate::Watcher, listing: &[orchard_usb::Device], id: &orchard_flow::DeviceId) -> bool {
+    listing.iter().any(|d| d.mode == orchard_usb::Mode::Normal &&
+        watcher.ecid(d).is_some_and(|ecid| crate::ecid_key(&ecid) == id.0))
+}
+
 /// Where staged files land on the device.
 const STAGING: &str = "/run/orchard";
 const LAYER: &str = "platform.tar.gz";
@@ -40,6 +47,8 @@ const SECRETS: &str = "secrets.json";
 pub enum Job {
     /// The install system of `device` showed up: open it and report.
     Open { usb: Box<orchard_usb::Device>, device: Device },
+    /// The CLI is waiting for iOS. Release the receiver so another session may open it.
+    Close,
     /// Plan and stage everything but the account.
     Prepare,
     /// Stage the secrets and stream the image.
@@ -51,7 +60,7 @@ pub enum Job {
 /// Starts the worker; jobs go in, flow events come out.
 pub fn spawn(executor: Executor, events: Sender<Event>) -> Sender<Job> {
     let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || Worker { executor, events, usb: None, session: None, device: None, gpt: None, protocol_retried: false, silence_retried: false, current: None, disk: None }.run(rx));
+    std::thread::spawn(move || Worker { executor, events, usb: None, session: None, receiver_failed: Arc::default(), device: None, gpt: None, protocol_retried: false, silence_retried: false, lost_to: None, current: None, disk: None }.run(rx));
     tx
 }
 
@@ -61,12 +70,17 @@ struct Worker {
     usb: Option<orchard_usb::Device>,
     events: Sender<Event>,
     session: Option<Session>,
+    /// The reader already reported a terminal failure while a USB write was outstanding.
+    receiver_failed: Arc<AtomicBool>,
     device: Option<Device>,
     gpt: Option<Gpt>,
     /// A fresh session was already tried after a protocol error.
     protocol_retried: bool,
     /// Likewise after the install system went silent.
     silence_retried: bool,
+    /// What ended the session the fresh one replaced: the cause to report if
+    /// the fresh session fails too (its own error is then only what followed).
+    lost_to: Option<String>,
     /// The plan or start job running, to run again on a fresh session that
     /// finds nothing written yet (the old one broke before the plan landed).
     current: Option<Interrupted>,
@@ -121,6 +135,10 @@ impl Worker {
         for job in jobs {
             let result = match job {
                 Job::Open { usb, device } => self.open(&usb, device),
+                Job::Close => {
+                    self.session = None;
+                    continue;
+                }
                 Job::Prepare => {
                     self.current = Some(Interrupted::Prepare);
                     self.prepare()
@@ -143,15 +161,22 @@ impl Worker {
     }
 
     fn report_failure(&mut self, e: Fail) {
+        if self.receiver_failed.load(Ordering::Acquire) {
+            // Reopening after the terminal event would cancel the phone's reboot.
+            self.session = None;
+            return;
+        }
         match e {
             // Silent while still on USB: one fresh session, then it is reported
             // (a cable pulled shows up on USB by itself; the device keeps going).
             Fail::Proto(Failure::Usb(e)) if e.kind == orchard_usb::Kind::Timeout => {
+                eprintln!("{} install: the session timed out: {e}", stamp());
                 self.session = None;
                 if self.silence_retried {
-                    self.send(Event::InstallRefused("the install system stopped answering".into()));
+                    self.send(Event::InstallRefused(format!("the install system stopped answering: {e}")));
                 } else {
                     self.silence_retried = true;
+                    self.lost_to = Some(e.to_string());
                     self.reopen();
                 }
             }
@@ -171,6 +196,7 @@ impl Worker {
                     self.send(Event::InstallRefused(format!("the connection to the install system broke: {f}")));
                 } else {
                     self.silence_retried = true;
+                    self.lost_to = Some(f.to_string());
                     self.reopen();
                 }
             }
@@ -201,7 +227,14 @@ impl Worker {
             }
             e => {
                 eprintln!("install: {e}");
-                self.send(Event::InstallRefused(e.to_string()));
+                // After a lost session, the first failure is the cause.
+                match self.lost_to.take() {
+                    Some(first) => {
+                        eprintln!("install: the session before this one was lost: {first}");
+                        self.send(Event::InstallRefused(format!("{first}; picking the install up again failed: {e}")));
+                    }
+                    None => self.send(Event::InstallRefused(e.to_string())),
+                }
             }
         }
     }
@@ -230,8 +263,10 @@ impl Worker {
                 }
             }),
         };
-        if let Err(e) = result {
-            self.report_failure(e);
+        match result {
+            // Picked up: what ended the old session is no longer the cause of anything.
+            Ok(()) => self.lost_to = None,
+            Err(e) => self.report_failure(e),
         }
     }
 
@@ -260,7 +295,10 @@ impl Worker {
     fn connect(&mut self, usb: &orchard_usb::Device, device: Device) -> std::result::Result<orchard_usb::install::Info, Fail> {
         // The disk file first: the install system looks at its disk once the session asks.
         self.attach_disk(usb, &device)?;
+        self.receiver_failed = Arc::default();
         let mut session = Session::open(usb)?;
+        let receiver_failed = self.receiver_failed.clone();
+        let n42 = device.board == "n42";
         let events = self.events.clone();
         let disk_stop = self.disk.as_ref().map(|(_, stop)| stop.clone());
         // A release that names a ready file: once installed and started, the
@@ -289,14 +327,23 @@ impl Worker {
                     }
                     Event::InstallFinished { ok: true }
                 }
-                proto::Event::Failed(f) => Event::InstallRefused(f.message.clone()),
+                proto::Event::Failed(f) => {
+                    receiver_failed.store(n42, Ordering::Release);
+                    Event::InstallRefused(f.message.clone())
+                }
                 _ => return,
             };
             let _ = events.send(event);
         });
         let info = session.info()?;
-        if info.ecid.as_deref().map(crate::ecid_key).as_deref() != Some(device.id.0.as_str()) || info.board != device.board {
-            return Err(Fail::Other(Error::new(Code::Format, "the install system answers for another device")));
+        if info.ecid.as_deref().map(crate::ecid_key).as_deref() != Some(device.id.0.as_str()) || !same_board(&info.board, &device.board) {
+            return Err(Fail::Other(Error::new(
+                Code::Format,
+                format!(
+                    "the install system answers for another device (it says ECID {:?} board {:?}; this is ECID {} board {})",
+                    info.ecid, info.board, device.id.0, device.board
+                ),
+            )));
         }
         self.usb = Some(usb.clone());
         self.session = Some(session);
@@ -495,9 +542,14 @@ impl Worker {
         self.write_plan(account)?;
         // Anything the plan needs that isn't on the device yet (a resumed install).
         self.stage()?;
-        let secrets = json!({"password": account.password, "pin": account.pin}).to_string().into_bytes();
-        let sha = sha256(&secrets);
-        self.session()?.put(SECRETS, secrets.len() as u64, &sha, &mut secrets.as_slice())?;
+        // The secrets likewise: after a cut-off stream the device holds them
+        // (it starts no stream without them) and takes no Put any more, only
+        // the stream again from its start.
+        if !self.session()?.info()?.staged.iter().any(|f| f == SECRETS) {
+            let secrets = json!({"password": account.password, "pin": account.pin}).to_string().into_bytes();
+            let sha = sha256(&secrets);
+            self.session()?.put(SECRETS, secrets.len() as u64, &sha, &mut secrets.as_slice())?;
+        }
         self.stream()
     }
 
@@ -624,6 +676,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_the_same_ecid_running_ios_ends_the_wait() {
+        use orchard_flow::DeviceId;
+        use orchard_usb::{Identity, Mode};
+        let udid = "0123456789abcdef0123456789abcdef01234567";
+        let phone = orchard_usb::Device {
+            mode: Mode::Normal, identity: Identity::from_udid(udid), location: "usb-1".into(), product: None, system: None,
+        };
+        let mut watcher = crate::Watcher::default();
+        let target = DeviceId("123".into());
+        let listing = std::slice::from_ref(&phone);
+        assert!(!back_in_ios(&watcher, listing, &target));
+        watcher.learn(udid, crate::lockdown::Answers { ecid: Some("456".into()), ..Default::default() });
+        assert!(!back_in_ios(&watcher, listing, &target));
+        watcher.learn(udid, crate::lockdown::Answers { ecid: Some("000123".into()), ..Default::default() });
+        assert!(back_in_ios(&watcher, listing, &target));
+        assert!(!back_in_ios(&watcher, &[orchard_usb::Device { mode: Mode::Recovery, ..phone }], &target));
+    }
+
+    #[test]
     fn flow_layout_counts_linux_and_boot_as_omarchys_and_the_rest_as_ipados() {
         let gpt = Gpt::from_inspect(&json!({
             "disk": {"path": "/dev/nvme0n1", "sector": 4096, "bytes": 128_000_000_000u64, "table_sha256": "t"},
@@ -665,5 +736,22 @@ mod tests {
         assert_eq!(u.len(), 36);
         assert_eq!(&u[14..15], "4");
         assert!(matches!(&u[19..20], "8" | "9" | "a" | "b"));
+    }
+}
+
+/// The install system names its board from the device tree's first
+/// compatible string; the 32-bit boards' trees keep Apple's target name
+/// (`apple,n42ap`), the catalog the board's (`n42`).
+fn same_board(reported: &str, board: &str) -> bool {
+    reported == board || reported.strip_suffix("ap") == Some(board)
+}
+
+#[cfg(test)]
+mod same_board_tests {
+    #[test]
+    fn apple_target_names_are_the_board() {
+        assert!(super::same_board("n42ap", "n42"));
+        assert!(super::same_board("j71b", "j71b"));
+        assert!(!super::same_board("n41ap", "n42"));
     }
 }

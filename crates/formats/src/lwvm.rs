@@ -227,7 +227,20 @@ pub fn free_runs(header: &[u8], snapshot: &Snapshot) -> Vec<(u64, u64)> {
 pub fn virtual_room(snapshot: &Snapshot) -> (u64, u64) {
     let header = HEADER_BYTES as u64;
     let begin = snapshot.partitions.iter().map(|p| p.end).max().unwrap_or(0).max(header).div_ceil(header) * header;
-    (begin, snapshot.media_bytes - begin)
+    (begin, virtual_end(snapshot).saturating_sub(begin))
+}
+
+/// Where iOS lets a partition end in the virtual space (iOS 8.4.1 LwVM,
+/// N42 kernelcache: the geometry at 0x80a71afc, the header check at
+/// 0x80a71f30): the media's whole chunks less eight, after the header
+/// reserve of two blocks and 16 KiB. A header with a partition past it
+/// fails iOS's sanity check, and iOS then waits for its root device.
+pub fn virtual_end(snapshot: &Snapshot) -> u64 {
+    let chunks = snapshot.media_bytes / snapshot.chunk_bytes;
+    match chunks.checked_sub(8) {
+        Some(usable) if usable > 0 => usable * snapshot.chunk_bytes + 2 * HEADER_BYTES as u64 + 0x4000,
+        _ => 0,
+    }
 }
 
 /// `(first chunk, chunks)` a new Linux entry could take: the free runs, cut

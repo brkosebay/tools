@@ -5,7 +5,7 @@ use std::sync::mpsc::{Receiver, Sender};
 
 struct FakeOut(Sender<Vec<u8>>);
 impl Outbound for FakeOut {
-    fn write(&mut self, data: &[u8], _: Duration) -> Result<(), Fault> {
+    fn write(&mut self, data: &[u8], _: &dyn Fn() -> bool) -> Result<(), Fault> {
         self.0.send(data.to_vec()).map_err(|_| Fault::new(Kind::Disconnected, "fake gone"))
     }
 }
