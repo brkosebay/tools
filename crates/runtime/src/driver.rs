@@ -344,8 +344,10 @@ impl<O: Observer> Driver<O> {
                         let device = next.state.device().cloned();
                         std::thread::spawn(move || {
                             let token = crate::overlay::Identity::random().token_hex();
-                            let started = crate::overlay::Companion::embedded()
-                                .and_then(|companion| crate::access_checkra1n::companion(&executor, &companion.helper, &token, orchard_flow::system_name()));
+                            let ecid = device.as_ref().map(|d| d.id.0.clone());
+                            let started = crate::overlay::Companion::embedded().and_then(|companion| {
+                                crate::access_checkra1n::companion(&executor, ecid.as_deref(), &companion.helper, &token, orchard_flow::system_name())
+                            });
                             match (started, device) {
                                 (Ok(session), Some(device)) => {
                                     let _ = jobs.send(CompanionJob::Attach { udid: session.udid.clone(), device, token });
