@@ -64,8 +64,28 @@ pub struct StorageLayout {
     pub minimum_container_bytes: Option<i64>,
     #[serde(default)]
     pub issue: Option<String>,
+    /// iOS's system snapshot (iOS 12 to 14); absent where the engine has
+    /// none to manage, and from helpers that don't report it.
+    #[serde(default)]
+    pub system_snapshot: Option<SystemSnapshot>,
     #[serde(skip)]
     backing: Option<usize>,
+}
+
+/// resize-apfs's `SystemSnapshot` (its optional fields are left out when nil).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemSnapshot {
+    pub name: String,
+    pub present: bool,
+    pub removable: bool,
+    #[serde(default)]
+    pub held_bytes: Option<i64>,
+    /// iOS runs from it: renamed and restarted first, never removed here.
+    #[serde(default)]
+    pub mounted_as_system: Option<bool>,
+    #[serde(default)]
+    pub restart_pending: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -91,6 +111,10 @@ pub struct Snapshot {
 }
 
 impl StorageLayout {
+    fn snapshot_present(&self, name: &str) -> bool {
+        self.system_snapshot.as_ref().is_some_and(|s| s.present && s.name == name)
+    }
+
     fn apfs(&self) -> Option<&StoragePartition> {
         self.backing.map(|i| &self.partitions[i])
     }
@@ -117,10 +141,31 @@ impl StorageLayout {
     /// The flow's view: iPadOS keeps at least what APFS reports as its
     /// smallest size; everything after it becomes Omarchy A's.
     pub fn flow_layout(&self) -> Layout {
+        self.flow_layout_for(true)
+    }
+
+    /// The same; `can_remove`: whether this helper takes `remove_snapshot`
+    /// (an older one answers "Unknown request."), else no snapshot is offered.
+    pub fn flow_layout_for(&self, can_remove: bool) -> Layout {
         let gb = |b: i64| (b.max(0) as f64 / 1e9).round() as u32;
         let up = |b: i64| (b.max(0) as f64 / 1e9).ceil() as u32;
         let apfs = self.apfs().unwrap();
-        let used = self.allocated_bytes.max(self.minimum_container_bytes.unwrap_or(0));
+        let total_gb = gb(self.splittable_bytes());
+        let snapshot = self.system_snapshot.as_ref().map(|s| {
+            // Without it, APFS's minimum drops by what it holds (resize-apfs's
+            // estimate; iOS's own minimum is read again after the removal).
+            let without = match (self.minimum_container_bytes, s.held_bytes) {
+                (Some(min), Some(held)) => self.allocated_bytes.max(min - held.max(0)),
+                _ => self.allocated_bytes.max(self.minimum_container_bytes.unwrap_or(0)),
+            };
+            orchard_flow::SystemSnapshot {
+                name: s.name.clone(),
+                present: s.present,
+                removable: can_remove && s.removable && s.mounted_as_system != Some(true) && s.restart_pending != Some(true),
+                held_bytes: s.held_bytes.map(|b| b.max(0) as u64),
+                max_omarchy_gb_without: total_gb.saturating_sub(up(without) + orchard_flow::HEADROOM_GB),
+            }
+        });
         let outside = self
             .partitions
             .iter()
@@ -132,11 +177,14 @@ impl StorageLayout {
             })
             .collect();
         Layout {
-            total_gb: gb(self.splittable_bytes()),
+            total_gb,
             ipados_gb: gb((apfs.last_lba - apfs.first_lba + 1) * self.sector_size),
-            ipados_used_gb: up(used),
+            // What is used, and APFS's minimum apart: the split keeps the higher.
+            ipados_used_gb: up(self.allocated_bytes),
+            ipados_min_gb: up(self.minimum_container_bytes.unwrap_or(0)),
             outside,
             outside_bytes: (self.splittable_bytes() - (apfs.last_lba - apfs.first_lba + 1) * self.sector_size).max(0) as u64,
+            snapshot,
         }
     }
 
@@ -222,11 +270,47 @@ impl Client {
 
     pub fn snapshot(&mut self) -> Result<Snapshot> {
         let raw = self.request(json!({"snapshot": {}}))?;
-        let mut snapshot: Snapshot =
-            serde_json::from_value(raw.clone()).map_err(|e| fail(format!("unreadable snapshot: {e}")))?;
-        snapshot.layout = snapshot.layout.resolve(&raw["layout"])?;
-        Ok(snapshot)
+        parse_snapshot(raw)
     }
+
+    /// Removes iOS's system snapshot `name` (resize-apfs's engine), refused
+    /// unless `revision` is the current layout's; answers with the storage
+    /// as the engine read it again afterwards. The engine inspects the disk
+    /// twice and asks APFS's minimum anew, so the answer may take a while.
+    pub fn remove_snapshot(&mut self, revision: &str, name: &str) -> Result<Snapshot> {
+        self.stream.set_read_timeout(Some(REMOVE_TIMEOUT))?;
+        let raw = self.request(json!({"remove_snapshot": {"revision": revision, "name": name}}));
+        self.stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+        recheck_removal(parse_snapshot(raw?)?, name, || {
+            std::thread::sleep(Duration::from_secs(2));
+            self.snapshot()
+        })
+    }
+}
+
+fn recheck_removal(mut after: Snapshot, name: &str, mut read: impl FnMut() -> Result<Snapshot>) -> Result<Snapshot> {
+    for _ in 0..5 {
+        if !after.layout.snapshot_present(name) {
+            break;
+        }
+        after = read()?;
+    }
+    Ok(after)
+}
+
+/// How long the helper may take to remove a snapshot and read the storage again.
+const REMOVE_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// What an older helper answers to a request it doesn't know.
+const UNKNOWN_REQUEST: &str = "Unknown request.";
+
+fn parse_snapshot(raw: Value) -> Result<Snapshot> {
+    let mut snapshot: Snapshot = serde_json::from_value(raw.clone()).map_err(|e| fail(format!("unreadable snapshot: {e}")))?;
+    snapshot.layout = snapshot.layout.resolve(&raw["layout"])?;
+    Ok(snapshot)
+}
+
+impl Client {
 
     pub fn split(&mut self, apfs_bytes: i64, revision: &str, replacing: &[String]) -> Result<()> {
         let mut body = json!({"apfs_bytes": apfs_bytes, "revision": revision});
@@ -244,6 +328,9 @@ pub enum Job {
     Split { omarchy_gb: u32 },
     /// Read the storage again and report it.
     Refresh,
+    /// Remove iOS's system snapshot of this name, then report the storage
+    /// (SnapshotRefused first where it wasn't removed).
+    RemoveSnapshot { name: String },
     /// Restart the iPad; answers when the companion took the request (or not).
     Restart(Sender<bool>),
 }
@@ -309,6 +396,11 @@ fn run(jobs: Receiver<Job>, events: Sender<Event>, logs: std::path::PathBuf) {
     // reconnect, which may find it already done (the connection can drop
     // while the iPad works).
     let mut split_pending = false;
+    // Whether this target's helper takes `remove_snapshot` (until it says
+    // "Unknown request."), and the snapshot whose removal the connection
+    // dropped during: the flow gets the layout once it is back.
+    let mut snapshot_removal = true;
+    let mut removal_pending: Option<String> = None;
     let mut next_try = Instant::now();
     let mut last_error = String::new();
     let (mut last_ping, mut last_poll) = (Instant::now(), Instant::now());
@@ -326,6 +418,8 @@ fn run(jobs: Receiver<Job>, events: Sender<Event>, logs: std::path::PathBuf) {
                 if !(same && session.is_some()) {
                     if !same {
                         announced = false;
+                        snapshot_removal = true;
+                        removal_pending = None;
                     }
                     target = Some(Target { udid, device, token });
                     session = None;
@@ -356,7 +450,64 @@ fn run(jobs: Receiver<Job>, events: Sender<Event>, logs: std::path::PathBuf) {
                     let _ = events.send(Event::SplitRefused(why));
                     if let (Some(s), Some(fresh)) = (session.as_mut(), fresh) {
                         s.layout = fresh.layout;
-                        let _ = events.send(Event::IpadosReady { layout: s.layout.flow_layout() });
+                        let _ = events.send(Event::IpadosReady { layout: s.layout.flow_layout_for(snapshot_removal) });
+                    }
+                }
+            }
+            Some(Job::RemoveSnapshot { name }) => {
+                let result = session.as_mut().ok_or_else(|| fail("the companion is not connected")).and_then(|s| {
+                    // The revision as it is now: the session's layout may be minutes old.
+                    let fresh = s.client.snapshot()?;
+                    s.layout = fresh.layout;
+                    let revision = s.layout.revision.clone();
+                    s.client.remove_snapshot(&revision, &name)
+                });
+                match result {
+                    Ok(after) => {
+                        if let Some(s) = session.as_mut() {
+                            s.layout = after.layout;
+                            if s.layout.snapshot_present(&name) {
+                                let _ = events.send(Event::SnapshotRefused(format!("The device still reports {name} after five checks.")));
+                            } else {
+                                let _ = events.send(Event::IpadosReady { layout: s.layout.flow_layout_for(snapshot_removal) });
+                            }
+                        }
+                    }
+                    // The helper answered and refused: the storage as it is now.
+                    Err(e) if e.code == Code::InvalidInput && session.is_some() => {
+                        eprintln!("companion: remove snapshot: {e}");
+                        let why = if e.message == UNKNOWN_REQUEST {
+                            snapshot_removal = false;
+                            "The companion on the device can't remove snapshots; it is older than this installer.".to_owned()
+                        } else {
+                            e.message.clone()
+                        };
+                        let _ = events.send(Event::SnapshotRefused(why));
+                        let s = session.as_mut().unwrap();
+                        match s.client.snapshot() {
+                            Ok(fresh) => {
+                                s.layout = fresh.layout;
+                                let _ = events.send(Event::IpadosReady { layout: s.layout.flow_layout_for(snapshot_removal) });
+                            }
+                            Err(e) => {
+                                eprintln!("companion: connection lost: {e}");
+                                session = None;
+                                next_try = Instant::now();
+                                removal_pending = Some(name);
+                                let _ = events.send(Event::CompanionLost);
+                            }
+                        }
+                    }
+                    // No answer (or none in time): whether it was removed is read
+                    // once the connection is back, and the flow, still waiting for
+                    // the removal, gets that layout then.
+                    Err(e) => {
+                        eprintln!("companion: remove snapshot: {e}");
+                        if session.take().is_some() {
+                            let _ = events.send(Event::CompanionLost);
+                        }
+                        next_try = Instant::now();
+                        removal_pending = Some(name);
                     }
                 }
             }
@@ -367,7 +518,7 @@ fn run(jobs: Receiver<Job>, events: Sender<Event>, logs: std::path::PathBuf) {
             Some(Job::Refresh) => match session.as_mut().map(|s| s.client.snapshot().map(|f| (f, s))) {
                 Some(Ok((fresh, s))) => {
                     s.layout = fresh.layout;
-                    let _ = events.send(Event::IpadosReady { layout: s.layout.flow_layout() });
+                    let _ = events.send(Event::IpadosReady { layout: s.layout.flow_layout_for(snapshot_removal) });
                 }
                 // Not answering: as a lost connection (Reconnecting…, then again).
                 Some(Err(e)) => {
@@ -395,6 +546,14 @@ fn run(jobs: Receiver<Job>, events: Sender<Event>, logs: std::path::PathBuf) {
                         let splitting = running.is_some() || split_pending;
                         if announced {
                             let _ = events.send(Event::CompanionBack);
+                            // A removal the connection dropped during: the storage as it is now.
+                            if let Some(name) = removal_pending.take().filter(|_| running.is_none()) {
+                                let layout = snapshot.layout.flow_layout_for(snapshot_removal);
+                                if layout.snapshot.as_ref().is_some_and(|s| s.present && s.name == name) {
+                                    let _ = events.send(Event::SnapshotRefused("The connection to the device dropped while removing the snapshot, and it is still there.".into()));
+                                }
+                                let _ = events.send(Event::IpadosReady { layout });
+                            }
                         } else if let Some(op) = running {
                             // A split this run didn't start is running (the
                             // installer was closed during it): watch it again.
@@ -403,7 +562,7 @@ fn run(jobs: Receiver<Job>, events: Sender<Event>, logs: std::path::PathBuf) {
                             let _ = events.send(Event::SplitRunning { device: t.device.clone(), omarchy_gb });
                             announced = true;
                         } else {
-                            let _ = events.send(Event::IpadosReady { layout: snapshot.layout.flow_layout() });
+                            let _ = events.send(Event::IpadosReady { layout: snapshot.layout.flow_layout_for(snapshot_removal) });
                             announced = true;
                         }
                         session = Some(Session { client, layout: snapshot.layout.clone(), splitting });
@@ -461,7 +620,7 @@ fn run(jobs: Receiver<Job>, events: Sender<Event>, logs: std::path::PathBuf) {
                         // The split is chosen again from the layout as it is now.
                         let fresh = s.client.snapshot()?;
                         s.layout = fresh.layout;
-                        let _ = events.send(Event::IpadosReady { layout: s.layout.flow_layout() });
+                        let _ = events.send(Event::IpadosReady { layout: s.layout.flow_layout_for(snapshot_removal) });
                     }
                     _ => {}
                 }
@@ -538,9 +697,71 @@ mod tests {
     fn the_engine_layout_becomes_the_flow_layout() {
         let s = parse(snapshot());
         let l = s.layout.flow_layout();
-        assert_eq!((l.total_gb, l.ipados_gb, l.ipados_used_gb), (32, 32, 20), "iPadOS keeps APFS's minimum");
+        assert_eq!((l.total_gb, l.ipados_gb, l.ipados_used_gb, l.ipados_min_gb), (32, 32, 19, 20), "used and the minimum apart");
+        assert_eq!(l.ipados_keeps_gb(), 20, "iPadOS keeps APFS's minimum");
         assert!(l.outside.is_empty());
         assert_eq!(l.max_omarchy_gb(), 10);
+        assert!(l.snapshot.is_none(), "a helper that reports none");
+    }
+
+    /// The iPhone 7 (iOS 14.1) of 2026-11-30: 128 GB, 43 GB allocated, and
+    /// orig-fs holding APFS's minimum at 102.5 GB.
+    fn held_by_orig_fs() -> Value {
+        let mut raw = snapshot();
+        let layout = &mut raw["layout"];
+        layout["sectorSize"] = json!(4096);
+        layout["lastUsableLBA"] = json!(31_249_994);
+        layout["partitions"][1]["lastLBA"] = json!(31_249_994);
+        layout["containerBytes"] = json!(127_600_000_000u64);
+        layout["allocatedBytes"] = json!(42_900_000_000u64);
+        layout["minimumContainerBytes"] = json!(102_500_000_000u64);
+        // As Swift encodes it: nil optionals are left out.
+        layout["systemSnapshot"] = json!({"name": "orig-fs", "present": true, "removable": true, "heldBytes": 59_200_000_000u64});
+        raw
+    }
+
+    #[test]
+    fn removal_rechecks_a_present_snapshot_until_it_disappears() {
+        let mut removed = held_by_orig_fs();
+        removed["layout"]["systemSnapshot"]["present"] = json!(false);
+        removed["layout"]["minimumContainerBytes"] = json!(45_000_000_000u64);
+        let mut replies = [parse(held_by_orig_fs()), parse(removed)].into_iter();
+        let after = recheck_removal(parse(held_by_orig_fs()), "orig-fs", || Ok(replies.next().unwrap())).unwrap();
+        assert!(!after.layout.snapshot_present("orig-fs"));
+        assert_eq!(after.layout.flow_layout().ipados_min_gb, 45);
+    }
+
+    #[test]
+    fn the_system_snapshot_is_read_into_the_layout() {
+        let s = parse(held_by_orig_fs());
+        let raw = s.layout.system_snapshot.as_ref().unwrap();
+        assert_eq!((raw.name.as_str(), raw.present, raw.removable, raw.held_bytes), ("orig-fs", true, true, Some(59_200_000_000)));
+        assert_eq!((raw.mounted_as_system, raw.restart_pending), (None, None));
+        let l = s.layout.flow_layout();
+        assert_eq!((l.total_gb, l.ipados_used_gb, l.ipados_min_gb), (128, 43, 103));
+        assert_eq!(l.max_omarchy_gb(), 23, "the minimum limits the split");
+        let offer = l.removable_snapshot().expect("offered");
+        assert_eq!((offer.name.as_str(), offer.held_bytes), ("orig-fs", Some(59_200_000_000)));
+        // 102.5 - 59.2 = 43.3 GB: iOS keeps 44, plus the headroom.
+        assert_eq!(offer.max_omarchy_gb_without, 128 - 44 - orchard_flow::HEADROOM_GB);
+    }
+
+    #[test]
+    fn a_snapshot_is_not_offered_where_it_cant_be_removed() {
+        let mut raw = held_by_orig_fs();
+        raw["layout"]["systemSnapshot"]["removable"] = json!(false);
+        assert!(parse(raw).layout.flow_layout().removable_snapshot().is_none(), "iOS boots from it or reverts to it");
+        let mut raw = held_by_orig_fs();
+        raw["layout"]["systemSnapshot"] = json!({"name": "com.apple.os.update-AB", "present": true, "removable": false, "heldBytes": 59_200_000_000u64, "mountedAsSystem": true});
+        assert!(parse(raw).layout.flow_layout().removable_snapshot().is_none(), "iOS runs from it");
+        let mut raw = held_by_orig_fs();
+        raw["layout"]["systemSnapshot"].as_object_mut().unwrap().remove("heldBytes");
+        assert!(parse(raw).layout.flow_layout().removable_snapshot().is_none(), "what it holds is unknown");
+        // An older helper said "Unknown request.".
+        let s = parse(held_by_orig_fs());
+        let l = s.layout.flow_layout_for(false);
+        assert!(l.removable_snapshot().is_none());
+        assert!(l.snapshot.is_some_and(|s| s.present && !s.removable), "still reported");
     }
 
     #[test]
