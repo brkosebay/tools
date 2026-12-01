@@ -78,7 +78,16 @@ fn start_ios(executor: &Executor) -> Result<String> {
     let (pin, release) = crate::flags::checkra1n_pin().ok_or_else(|| Error::new(Code::NotFound, "checkra1n publishes no build for this computer"))?;
     let checkra1n = executor.palera1n(pin, release)?;
     let (log, log_path) = executor.log_file("checkra1n")?;
-    let mut command = Command::new(&checkra1n);
+    // On an Apple Silicon Mac the x86_64 slice runs, under Rosetta: the arm64
+    // slice of checkra1n 0.1337.3 resets an iPhone 7 at the checkm8 trigger
+    // (see chain.rs, run_tool).
+    let mut command = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        let mut c = Command::new("/usr/bin/arch");
+        c.arg("-x86_64").arg(&checkra1n);
+        c
+    } else {
+        Command::new(&checkra1n)
+    };
     // -v: it says when the device drops off after the exploit, which the
     // USB port reset goes by.
     command.args(["--cli", "-v"]).stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log);
