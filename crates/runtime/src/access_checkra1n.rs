@@ -404,6 +404,20 @@ const COMPANION: &str = "/private/var/OrchardCompanion";
 /// `helper` there, taking `token` and saying `system` for what is installed.
 pub fn companion(executor: &Executor, ecid: Option<&str>, helper: &[u8], token: &str, system: &str) -> Result<Companion> {
     let udid = start_ios(executor, ecid)?;
+    companion_on(udid, helper, token, system)
+}
+
+/// The UDID of the device with this ECID when iOS on it already runs as
+/// checkra1n started it (its SSH server answers): an installer started again
+/// goes on from there, without another round through DFU mode.
+pub fn running(ecid: &str) -> Option<String> {
+    ssh_answers(Some(ecid)).ok().flatten()
+}
+
+/// Puts the companion's helper on a device checkra1n has started and starts
+/// it. A helper an earlier session left is stopped first; a split it was
+/// doing is in the engine's journal, and the new helper goes on with it.
+pub fn companion_on(udid: String, helper: &[u8], token: &str, system: &str) -> Result<Companion> {
     let ssh = Ssh::open(&udid)?;
     let (program, pidfile) = (format!("{COMPANION}/orchard-companion"), format!("{COMPANION}/helper.pid"));
     ssh.must(
