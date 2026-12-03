@@ -1112,6 +1112,8 @@ struct Shared {
 struct KdfuSaid {
     problem: Option<String>,
     left: bool,
+    /// "Waiting for iOS's SSH server" was said for this try.
+    ssh_wait: bool,
     /// How often iOS's root password was asked this run.
     asked: u32,
 }
@@ -1239,7 +1241,7 @@ impl Shared {
 
     /// kDFU from the device's own iOS (kloader): the steps, what went wrong
     /// and iOS's root password. Some: the run ends.
-    fn kdfu(&mut self, out: &mut Out, state: &State, first: bool, send: &dyn Fn(Event)) -> Option<ExitCode> {
+    fn kdfu(&mut self, out: &mut Out, state: &State, log: &[String], first: bool, send: &dyn Fn(Event)) -> Option<ExitCode> {
         match state {
             State::EnteringKdfu { left, problem, .. } => {
                 if first || (problem.is_none() && self.kdfu.problem.is_some()) {
@@ -1250,6 +1252,15 @@ impl Shared {
                         out.sub(orchard_flow::for_device("Your iPad runs iPadOS: the installer takes it into kDFU mode from there, with kloader over SSH."));
                     }
                     out.term.live_restart(vec![s("Starting kloader", SUB)]);
+                }
+                // iOS just started: its SSH server is waited for, and that shows.
+                let ssh_wait = orchard_runtime::kloader::SSH_WAITING;
+                if !*left && problem.is_none() && !self.kdfu.ssh_wait && log.last().is_some_and(|l| l == ssh_wait) {
+                    self.kdfu.ssh_wait = true;
+                    out.term.live(None);
+                    out.event(json!({"event": "kdfu", "step": "ssh-wait"}));
+                    out.sub(ssh_wait);
+                    out.term.live_restart(vec![s("Waiting for iOS's SSH server", SUB)]);
                 }
                 if *left && problem.is_none() && !self.kdfu.left {
                     self.kdfu.left = true;
@@ -1810,7 +1821,7 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
             State::Connect | State::Several { .. } | State::Unsupported { .. } => {}
             State::Restarting { slow, .. } => shared.restarting(&mut out, *slow, first),
             State::EnteringKdfu { .. } | State::KdfuPassword { .. } => {
-                if let Some(code) = shared.kdfu(&mut out, &flow.state, first, &send) {
+                if let Some(code) = shared.kdfu(&mut out, &flow.state, &flow.start_log, first, &send) {
                     return code;
                 }
             }
@@ -2795,7 +2806,7 @@ pub fn launch(global: &Global, args: &LaunchArgs) -> ExitCode {
             // Getting there is the person's: launch only waits, up to
             // ORCHARD_PWNED_DFU_SECONDS, or not at all with --no-wait.
             State::EnteringKdfu { .. } | State::KdfuPassword { .. } => {
-                if let Some(code) = shared.kdfu(&mut out, &flow.state, first, &send) {
+                if let Some(code) = shared.kdfu(&mut out, &flow.state, &flow.start_log, first, &send) {
                     return code;
                 }
             }
