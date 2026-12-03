@@ -595,6 +595,11 @@ impl Executor {
         !self.index.is_empty()
     }
 
+    /// The release index this run reads, if it reads one.
+    pub fn index(&self) -> Option<&str> {
+        self.has_index().then_some(self.index.as_str())
+    }
+
     /// The current release, read once from the index.
     pub fn release(&self) -> Result<Release> {
         self.load_release(false)

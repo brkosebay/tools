@@ -17,6 +17,7 @@ pub mod flags;
 pub mod ibss;
 pub mod kloader;
 pub mod install;
+pub mod installed;
 pub use orchard_boards::kernel_package;
 pub mod launcher;
 pub mod stamp;
