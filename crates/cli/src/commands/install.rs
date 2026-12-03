@@ -208,9 +208,9 @@ pub struct ToolFlags {
 
 /// The flow's Options from the flags; None when none of them was given, so
 /// the environment's switches count as before.
-fn flow_options(access: Option<&str>, tool: &ToolFlags, busy_cpu: bool, kloader: bool) -> Option<orchard_flow::Options> {
+fn flow_options(access: Option<&str>, boot: Option<&str>, tool: &ToolFlags, busy_cpu: bool, kloader: bool) -> Option<orchard_flow::Options> {
     use orchard_flow::{Helper, Palera1n};
-    if access.is_none() && tool.palera1n_version.is_none() && tool.port_reset.is_none() && kloader {
+    if access.is_none() && boot.is_none() && tool.palera1n_version.is_none() && tool.port_reset.is_none() && kloader {
         return None;
     }
     let env = |name: &str| std::env::var(name).ok().map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
@@ -228,8 +228,10 @@ fn flow_options(access: Option<&str>, tool: &ToolFlags, busy_cpu: bool, kloader:
         helper,
         // The route named with --boot (or its short forms, or ORCHARD_BOOT):
         // the flow has to know it too, since it decides by it whether other
-        // devices on USB hold a start up (the ibss route is addressed).
-        start: orchard_runtime::flags::chosen_boot().or_else(|| env("ORCHARD_BOOT")).and_then(|b| match b.as_str() {
+        // devices on USB hold a start up (the ibss route is addressed), and
+        // which tool it fetches: on a board whose default is ibss,
+        // --palera1n must reach the flow as much as the start.
+        start: boot.map(str::to_owned).or_else(orchard_runtime::flags::chosen_boot).or_else(|| env("ORCHARD_BOOT")).and_then(|b| match b.as_str() {
             "ibss" => Some(orchard_flow::Start::Ibss),
             "checkra1n" => Some(orchard_flow::Start::Checkra1n),
             "palera1n" => Some(orchard_flow::Start::Palera1n),
@@ -1694,7 +1696,7 @@ pub fn install(global: &Global, args: &InstallArgs) -> ExitCode {
     let send = |e: Event| {
         let _ = handle.events.send(e);
     };
-    if let Some(options) = flow_options(args.access.as_deref(), &args.tool, args.busy_cpu, !args.kdfu.no_kloader) {
+    if let Some(options) = flow_options(args.access.as_deref(), args.boot.as_deref().or(args.short.route()), &args.tool, args.busy_cpu, !args.kdfu.no_kloader) {
         send(Event::SetOptions(options));
     }
     let mut shared = Shared::new(App::Installer, args.wait, global);
@@ -2879,7 +2881,7 @@ pub fn launch(global: &Global, args: &LaunchArgs) -> ExitCode {
         // starts only the entry it names.
         send(Event::AskEntry);
     }
-    if let Some(options) = flow_options(None, &args.tool, args.busy_cpu, !args.kdfu.no_kloader) {
+    if let Some(options) = flow_options(None, args.boot.as_deref().or(args.short.route()), &args.tool, args.busy_cpu, !args.kdfu.no_kloader) {
         send(Event::SetOptions(options));
     }
     let mut shared = Shared::new(App::Launcher, args.wait, global);
@@ -3301,14 +3303,18 @@ mod tests {
     #[test]
     fn the_flags_are_the_windows_options() {
         let tool = |palera1n_version: Option<&str>, port_reset| ToolFlags { palera1n_version: palera1n_version.map(str::to_owned), port_reset };
-        assert!(flow_options(None, &tool(None, None), true, true).is_none());
-        let o = flow_options(None, &tool(None, None), false, false).unwrap();
+        assert!(flow_options(None, None, &tool(None, None), true, true).is_none());
+        let o = flow_options(None, None, &tool(None, None), false, false).unwrap();
         assert!(!o.kloader, "--no-kloader");
-        let o = flow_options(Some("dopamine"), &tool(Some("2.4"), Some(0)), false, true).unwrap();
+        let o = flow_options(Some("dopamine"), None, &tool(Some("2.4"), Some(0)), false, true).unwrap();
         assert!(o.kloader);
         assert_eq!((o.helper, o.palera1n, o.port_reset), (Some(orchard_flow::Helper::Dopamine), orchard_flow::Palera1n::Two, None));
-        let o = flow_options(Some("checkra1n"), &tool(Some("3"), Some(15)), true, true).unwrap();
+        let o = flow_options(Some("checkra1n"), None, &tool(Some("3"), Some(15)), true, true).unwrap();
         assert_eq!((o.helper, o.palera1n, o.port_reset, o.busy_cpu), (Some(orchard_flow::Helper::Checkra1n), orchard_flow::Palera1n::Three, Some(15), true));
+        // --palera1n alone: the flow starts by it too, not by the board's
+        // default route (ibss on the iPad 5 and the iPhone 7).
+        let o = flow_options(None, Some("palera1n"), &tool(None, None), false, true).unwrap();
+        assert_eq!(o.start, Some(orchard_flow::Start::Palera1n));
         assert_eq!(ios_answer("14.8"), Some(orchard_flow::OsVersion::Below15));
         assert_eq!(ios_answer("15"), Some(orchard_flow::OsVersion::AtLeast15));
         assert_eq!(ios_answer("new"), None);
