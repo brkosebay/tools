@@ -523,7 +523,21 @@ fn run_tool(executor: &Executor, session: &mut Session<Host>, from: Mode, name: 
     let progress = Progress::start(log_path.clone(), executor.events(), replug.as_ref().map(|w| w.done.clone()));
     // In a pseudo-terminal (`script`), so palera1n writes each line at once
     // and its progress can be followed while it runs.
-    let mut command = in_terminal(palera1n, args);
+    //
+    // checkra1n 0.1337.3 is a universal binary, and its arm64 slice resets
+    // an iPhone 7 (D101, iOS 14.1) at the checkm8 trigger: the device leaves
+    // DFU mode and restarts instead of coming back in download mode (five
+    // runs of five, 2026-11-30). The x86_64 slice under Rosetta took the
+    // same device to PongoOS, so on an Apple silicon Mac that slice runs
+    // where Rosetta is installed (without it, the arm64 slice runs as before).
+    let rosetta = || std::path::Path::new("/Library/Apple/usr/libexec/oah/libRosettaRuntime").exists();
+    let mut command = if name == "checkra1n" && cfg!(all(target_os = "macos", target_arch = "aarch64")) && rosetta() {
+        let mut sliced = vec![std::ffi::OsString::from("-x86_64"), palera1n.as_os_str().to_owned()];
+        sliced.extend_from_slice(args);
+        in_terminal(std::path::Path::new("/usr/bin/arch"), &sliced)
+    } else {
+        in_terminal(palera1n, args)
+    };
     // --busy-cpu: the exploit tool on a core of its own, the others busy
     // until it ends.
     let busy = (from == Mode::Dfu).then(crate::busy::plan).flatten().map(|(core, others)| {
