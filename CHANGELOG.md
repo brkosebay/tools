@@ -13,6 +13,8 @@ is on main, the release is published with that section as its notes (AGENTS.md, 
 
 - On Linux, running Orchard as root leaves the USB access rule for your
   regular account in place.
+- On a Mac with Apple silicon, the launcher runs checkra1n's Intel build
+  under Rosetta: its Apple silicon build reset an iPhone 7 at the exploit.
 
 ### Command line
 
